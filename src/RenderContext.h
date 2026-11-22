@@ -191,6 +191,7 @@ enum class Format
 	D24_UNORM_S8_UINT = 45,
 	R16_FLOAT = 54,
 	R8_UNORM = 61,
+	R8_UINT = 62, // shading rate images
 	B8G8R8A8_UNORM = 87,
 	BC7_UNORM = 98,
 	BC7_UNORM_SRGB = 99
@@ -231,6 +232,12 @@ inline ResourceUsageFlags operator|(ResourceUsageFlags a, ResourceUsageFlags b)
 	return static_cast<ResourceUsageFlags>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
 }
 
+struct ClearValue
+{
+	float colour[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+	float depth = 0.0f;
+};
+
 struct TextureDesc
 {
 	TextureDimension dimension = TextureDimension::Texture2D;
@@ -241,6 +248,8 @@ struct TextureDesc
 	Format format = Format::R8G8B8A8_UNORM;
 	ResourceUsageFlags usageFlags = ResourceUsageFlags::None;
 	ResourceLayout initialLayout = ResourceLayout::Undefined;
+	// Optimized clear value for render target and depth stencil textures; clears are fastest with it.
+	ClearValue clearValue;
 	std::string debugName;
 };
 
@@ -274,12 +283,13 @@ struct Resource
 {
 	void *ptr = nullptr;
 	ResourceKind kind = ResourceKind::Unknown;
+	uint32_t mip = 0; // the mip a render target or depth stencil binds or clears
 };
 
 struct ResourceTransitionDesc
 {
 	ResourceHandle resource;
-	uint subresource;
+	uint subresource = UINT32_MAX; // a texture mip (every array slice and plane), or UINT32_MAX for all
 	ResourceLayout layoutBefore;
 	ResourceLayout layoutAfter;
 	ResourceSync syncBefore;
@@ -288,11 +298,40 @@ struct ResourceTransitionDesc
 	ResourceAccess accessAfter;
 };
 
-struct ClearValue
+// Snapshot of the enhanced-barrier state the context tracks for a resource.
+struct ResourceState
 {
-	float colour[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-	float depth = 0.0f;
+	ResourceLayout layout = ResourceLayout::Undefined;
+	ResourceSync sync = ResourceSync::None;
+	ResourceAccess access = ResourceAccess::NoAccess;
 };
+
+// Hardware queues that commands can be recorded for. (The copy queue is used internally by
+// BeginUpload/EndUpload and is not exposed for recording.)
+enum class QueueType : uint8_t
+{
+	Graphics = 0,
+	Compute = 1
+};
+
+inline constexpr uint32_t kQueueTypeCount = 2;
+
+// A point on a queue's timeline: once the queue's fence reaches value, everything submitted to
+// queue up to the submit that produced this point has finished.
+struct QueueSyncPoint
+{
+	QueueType queue = QueueType::Graphics;
+	uint64_t value = 0;
+};
+
+struct ResourceAllocationInfo
+{
+	uint64_t sizeInBytes = 0;
+	uint64_t alignment = 0;
+};
+
+using MemoryHeapHandle = uint32_t;
+static constexpr MemoryHeapHandle InvalidMemoryHeapHandle = UINT32_MAX;
 
 struct TextureMipData
 {
@@ -546,6 +585,9 @@ public:
 	virtual void UpdateTLAS(AccelerationStructureHandle handle, std::span<const TLASInstance> instances) = 0;
 	virtual void BuildCompactedBLASes(std::span<const AccelerationStructureHandle> handles) = 0;
 	virtual ResourceHandle GetAccelerationStructureSRV(AccelerationStructureHandle handle) = 0;
+	// A BLAS or TLAS buffer as a resource handle, for barriers such as a render graph import. A TLAS gives its SRV
+	// handle; a BLAS's follows it to its compacted buffer, so ask again after BuildCompactedBLASes.
+	virtual ResourceHandle GetAccelerationStructureResource(AccelerationStructureHandle handle) = 0;
 	virtual void DestroyAccelerationStructure(AccelerationStructureHandle handle) = 0;
 	virtual void UAVBarrierForAccelerationStructures() = 0;
 
@@ -627,6 +669,8 @@ public:
 	virtual void SetGraphics32BitConstants(const void *data, uint32_t num32BitValues) = 0;
 	virtual ResourceViewInfo GetResourceViewInfo(ResourceHandle handle) const = 0;
 	virtual Resource GetResource(ResourceHandle handle) const = 0;
+	// Size, mips and format of a texture (a cube reads back as a six slice 2D array).
+	virtual TextureDesc GetTextureDesc(ResourceHandle handle) const = 0;
 	virtual void TransitionResource(ResourceHandle handle,
 									ResourceLayout newLayout,
 									ResourceSync newSync,
@@ -643,6 +687,50 @@ public:
 	virtual void DestroyResource(ResourceHandle handle) = 0;
 
 	virtual std::unique_ptr<ITextureCompressor> CreateTextureCompressor() = 0;
+
+	// Multi-queue recording
+	// Every recording call goes to this frame's list for the recording queue (Graphics by default).
+	virtual void SetRecordingQueue(QueueType queue) = 0;
+	virtual QueueType GetRecordingQueue() const = 0;
+	// Opens this frame's list for the queue and binds descriptor heaps.
+	// It can be reopened after SubmitQueue any number of times per frame.
+	virtual void BeginQueueCommandList(QueueType queue) = 0;
+	virtual bool IsQueueCommandListOpen(QueueType queue) const = 0;
+	// Closes and executes the queue's open command list, then signals the queue's fence.
+	virtual QueueSyncPoint SubmitQueue(QueueType queue) = 0;
+	// GPU-side wait: work submitted to queue after this call starts only once point is reached.
+	virtual void QueueWait(QueueType queue, const QueueSyncPoint &point) = 0;
+	// The sync point covering everything submitted to queue so far (EndFrame's submit included).
+	virtual QueueSyncPoint GetLastSyncPoint(QueueType queue) const = 0;
+	// CPU-side wait.
+	virtual void WaitForSyncPoint(const QueueSyncPoint &point) = 0;
+
+	// Explicit barriers in one call from the given before-states; tracking takes the after-states.
+	// InvalidResourceHandle makes a global barrier, and barriers cover whole resources.
+	virtual void RecordBarriers(std::span<const ResourceTransitionDesc> barriers) = 0;
+	virtual ResourceState GetResourceState(ResourceHandle handle) const = 0;
+
+	// Placed resources (memory aliasing)
+	virtual ResourceAllocationInfo GetTextureAllocationInfo(const TextureDesc &desc) const = 0;
+	virtual ResourceAllocationInfo GetBufferAllocationInfo(const BufferDesc &desc) const = 0;
+	// A default-heap block that buffers and textures can be placed in (needs resource heap tier 2).
+	virtual MemoryHeapHandle CreateMemoryHeap(uint64_t sizeInBytes, const std::string &debugName = {}) = 0;
+	// Destroy every resource placed in the heap first.
+	virtual void DestroyMemoryHeap(MemoryHeapHandle heap) = 0;
+	virtual ResourceHandle CreatePlacedTexture(MemoryHeapHandle heap,
+												 uint64_t offset,
+												 const TextureDesc &desc,
+												 ResourceViewType viewType) = 0;
+	virtual ResourceHandle CreatePlacedBuffer(MemoryHeapHandle heap,
+												uint64_t offset,
+												const BufferDesc &desc,
+												ResourceViewType viewType) = 0;
+
+	// Readback
+	// Persistently mapped readback buffer for reading GPU results on the CPU.
+	virtual ResourceHandle CreateReadbackBuffer(const BufferDesc &desc) = 0;
+	// Copies bytes out of a readback buffer. Wait for the GPU work that wrote it first.
+	virtual void ReadReadbackBuffer(ResourceHandle handle, void *dst, uint64_t offset, uint64_t sizeInBytes) const = 0;
 
 	uint GetCurrentFrameIndex() const
 	{

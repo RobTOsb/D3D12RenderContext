@@ -12,9 +12,6 @@
 #include <cassert>
 #include <cstring>
 
-#undef min
-#undef max
-
 static uint64_t AlignUp(uint64_t size, uint64_t alignment)
 {
 	return (size + alignment - 1) & ~(alignment - 1);
@@ -115,6 +112,17 @@ void D3D12RenderContext::CreatePerFrameResources()
 		perFrameResources_[i].graphicsCommandList = perFrameResources_[i].graphicsCommandAllocator->CreateCommandList();
 		perFrameResources_[i].fence = device_->CreateFence(0);
 		perFrameResources_[i].fenceValue = 0;
+
+		perFrameResources_[i].computeCommandAllocator = device_->CreateCommandAllocator(D3D12CommandListType::Compute);
+		// Created closed (D3D12CommandList closes new lists); BeginQueueCommandList opens it.
+		perFrameResources_[i].computeCommandList = perFrameResources_[i].computeCommandAllocator->CreateCommandList();
+		perFrameResources_[i].computeFenceValue = 0;
+	}
+
+	for (uint32_t q = 0; q < kQueueTypeCount; ++q)
+	{
+		queueFences_[q] = device_->CreateFence(0);
+		queueFenceValues_[q] = 0;
 	}
 
 	gpuProfiler_ = std::make_unique<D3D12GPUProfiler>(device_.get(), graphicsQueue_.get(), framesInFlight_);
@@ -128,8 +136,11 @@ void D3D12RenderContext::BeginFrame()
 	{
 		frameResources.fence->Wait(frameResources.fenceValue);
 	}
+	queueFences_[static_cast<uint32_t>(QueueType::Compute)]->Wait(frameResources.computeFenceValue);
 
 	frameResources.graphicsCommandAllocator->Reset();
+	frameResources.computeCommandAllocator->Reset();
+	recordingQueue_ = QueueType::Graphics;
 
 	// The fence wait above means this slot's shader visible heaps are no longer in use by the GPU.
 	resourceDescriptorHeap_->BeginFrame(currentFrameIndex_);
@@ -154,6 +165,10 @@ void D3D12RenderContext::EndFrame()
 	D3D12CommandList *commandLists[] = { frameResources.graphicsCommandList.get() };
 	graphicsQueue_->ExecuteCommandLists(commandLists, 1, syncInfo);
 
+	// Also advance the graphics queue's own timeline so GetLastSyncPoint(Graphics) covers this submit.
+	const uint32_t graphics = static_cast<uint32_t>(QueueType::Graphics);
+	graphicsQueue_->Signal(queueFences_[graphics].get(), ++queueFenceValues_[graphics]);
+
 	currentFrame_++;
 	currentFrameIndex_ = currentFrame_ % framesInFlight_;
 }
@@ -162,6 +177,7 @@ void D3D12RenderContext::BeginGraphicsCommandList()
 {
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
 	frameResources.graphicsCommandList->BeginCommandList();
+	frameResources.listOpen[static_cast<uint32_t>(QueueType::Graphics)] = true;
 }
 
 void D3D12RenderContext::EndGraphicsCommandList()
@@ -169,6 +185,7 @@ void D3D12RenderContext::EndGraphicsCommandList()
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
 	gpuProfiler_->EndFrame(frameResources.graphicsCommandList.get());
 	frameResources.graphicsCommandList->EndCommandList();
+	frameResources.listOpen[static_cast<uint32_t>(QueueType::Graphics)] = false;
 }
 
 void D3D12RenderContext::WaitForGPUIdle()
@@ -181,6 +198,85 @@ void D3D12RenderContext::WaitForGPUIdle()
 			frameResources.fence->Wait(frameResources.fenceValue);
 		}
 	}
+	for (uint32_t q = 0; q < kQueueTypeCount; ++q)
+	{
+		if (queueFences_[q])
+		{
+			queueFences_[q]->Wait(queueFenceValues_[q]);
+		}
+	}
+}
+
+void D3D12RenderContext::SetRecordingQueue(QueueType queue)
+{
+	recordingQueue_ = queue;
+}
+
+void D3D12RenderContext::BeginQueueCommandList(QueueType queue)
+{
+	auto &frameResources = perFrameResources_[currentFrameIndex_];
+	const uint32_t q = static_cast<uint32_t>(queue);
+	if (frameResources.listOpen[q])
+	{
+		throw std::runtime_error("BeginQueueCommandList: the queue's command list is already open.");
+	}
+	D3D12CommandList *list = GetQueueCommandList(frameResources, queue);
+	list->BeginCommandList();
+	list->SetDescriptorHeaps(resourceDescriptorHeap_.get());
+	frameResources.listOpen[q] = true;
+}
+
+bool D3D12RenderContext::IsQueueCommandListOpen(QueueType queue) const
+{
+	return perFrameResources_[currentFrameIndex_].listOpen[static_cast<uint32_t>(queue)];
+}
+
+QueueSyncPoint D3D12RenderContext::SubmitQueue(QueueType queue)
+{
+	auto &frameResources = perFrameResources_[currentFrameIndex_];
+	const uint32_t q = static_cast<uint32_t>(queue);
+	if (!frameResources.listOpen[q])
+	{
+		throw std::runtime_error("SubmitQueue: the queue's command list is not open.");
+	}
+
+	D3D12CommandList *list = GetQueueCommandList(frameResources, queue);
+	list->EndCommandList();
+	frameResources.listOpen[q] = false;
+
+	// Copy this frame's new descriptors to the shader visible heap before the GPU reads them.
+	// Slots in use by work in flight get identical bytes, so a mid-frame flush is safe.
+	resourceDescriptorHeap_->Flush();
+
+	D3D12CommandQueue *commandQueue = GetQueue(queue);
+	commandQueue->ExecuteCommandLists(&list, 1);
+	const uint64_t value = ++queueFenceValues_[q];
+	commandQueue->Signal(queueFences_[q].get(), value);
+
+	if (queue == QueueType::Compute)
+	{
+		frameResources.computeFenceValue = value;
+	}
+	return QueueSyncPoint{ queue, value };
+}
+
+void D3D12RenderContext::QueueWait(QueueType queue, const QueueSyncPoint &point)
+{
+	if (point.value == 0)
+	{
+		return; // nothing was ever submitted on that queue
+	}
+	GetQueue(queue)->Wait(queueFences_[static_cast<uint32_t>(point.queue)].get(), point.value);
+}
+
+QueueSyncPoint D3D12RenderContext::GetLastSyncPoint(QueueType queue) const
+{
+	return QueueSyncPoint{ queue, queueFenceValues_[static_cast<uint32_t>(queue)] };
+}
+
+void D3D12RenderContext::WaitForSyncPoint(const QueueSyncPoint &point)
+{
+	queueFences_[static_cast<uint32_t>(point.queue)]->Wait(point.value);
 }
 
 void D3D12RenderContext::Present()
@@ -401,7 +497,7 @@ void D3D12RenderContext::SetGraphicsPipeline(PipelineHandle pipelineHandle)
 	if (it != graphicsPipelines_.end())
 	{
 		auto &frameResources = perFrameResources_[currentFrameIndex_];
-		frameResources.graphicsCommandList->SetGraphicsPipeline(it->second.get());
+		RecordingList(frameResources)->SetGraphicsPipeline(it->second.get());
 		currentGraphicsPipeline_ = it->second.get();
 
 		lastBoundPipelineKind_ = PipelineKind::Graphics;
@@ -411,7 +507,7 @@ void D3D12RenderContext::SetGraphicsPipeline(PipelineHandle pipelineHandle)
 				currentGraphicsPipeline_->GetReflectedRootSignature(),
 				resourceDescriptorHeap_->GetGPUDescriptorHandleForHeapStart(),
 				[&](uint32_t param, GPUDescriptorHandle handle)
-				{ frameResources.graphicsCommandList->SetGraphicsDescriptorTable(param, handle); });
+				{ RecordingList(frameResources)->SetGraphicsDescriptorTable(param, handle); });
 	}
 	else
 	{
@@ -443,9 +539,9 @@ void D3D12RenderContext::SetSRV(uint32_t shaderRegister, ResourceHandle resource
 			[shaderRegister](const ReflectedRootBinding &b)
 			{ return ByRegister(b, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, shaderRegister); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
-			{ frameResources.graphicsCommandList->SetGraphicsDescriptorTable(param, handle); },
+			{ RecordingList(frameResources)->SetGraphicsDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
-			{ frameResources.graphicsCommandList->SetGraphicsRootSRV(param, va); },
+			{ RecordingList(frameResources)->SetGraphicsRootSRV(param, va); },
 			"SetSRV: no SRV binding found at the given shader register.");
 }
 
@@ -463,9 +559,9 @@ void D3D12RenderContext::SetUAV(uint32_t shaderRegister, ResourceHandle resource
 			[shaderRegister](const ReflectedRootBinding &b)
 			{ return ByRegister(b, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, shaderRegister); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
-			{ frameResources.graphicsCommandList->SetGraphicsDescriptorTable(param, handle); },
+			{ RecordingList(frameResources)->SetGraphicsDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
-			{ frameResources.graphicsCommandList->SetGraphicsRootUAV(param, va); },
+			{ RecordingList(frameResources)->SetGraphicsRootUAV(param, va); },
 			"SetUAV: no UAV binding found at the given shader register.");
 }
 
@@ -483,9 +579,9 @@ void D3D12RenderContext::SetConstantBuffer(uint32_t shaderRegister, ResourceHand
 			[shaderRegister](const ReflectedRootBinding &b)
 			{ return ByRegister(b, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, shaderRegister); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
-			{ frameResources.graphicsCommandList->SetGraphicsDescriptorTable(param, handle); },
+			{ RecordingList(frameResources)->SetGraphicsDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
-			{ frameResources.graphicsCommandList->SetGraphicsRootCBV(param, va); },
+			{ RecordingList(frameResources)->SetGraphicsRootCBV(param, va); },
 			"SetConstantBuffer: no CBV binding found at the given shader register.");
 }
 
@@ -502,9 +598,9 @@ void D3D12RenderContext::SetSRVByName(const std::string &name, ResourceHandle re
 			resource,
 			[&name](const ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, name); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
-			{ frameResources.graphicsCommandList->SetGraphicsDescriptorTable(param, handle); },
+			{ RecordingList(frameResources)->SetGraphicsDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
-			{ frameResources.graphicsCommandList->SetGraphicsRootSRV(param, va); },
+			{ RecordingList(frameResources)->SetGraphicsRootSRV(param, va); },
 			"SetSRVByName: no SRV binding found with the given name.",
 			false);
 }
@@ -522,9 +618,9 @@ void D3D12RenderContext::SetUAVByName(const std::string &name, ResourceHandle re
 			resource,
 			[&name](const ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, name); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
-			{ frameResources.graphicsCommandList->SetGraphicsDescriptorTable(param, handle); },
+			{ RecordingList(frameResources)->SetGraphicsDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
-			{ frameResources.graphicsCommandList->SetGraphicsRootUAV(param, va); },
+			{ RecordingList(frameResources)->SetGraphicsRootUAV(param, va); },
 			"SetUAVByName: no UAV binding found with the given name.",
 			false);
 }
@@ -542,9 +638,9 @@ void D3D12RenderContext::SetConstantBufferByName(const std::string &name, Resour
 			resource,
 			[&name](const ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, name); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
-			{ frameResources.graphicsCommandList->SetGraphicsDescriptorTable(param, handle); },
+			{ RecordingList(frameResources)->SetGraphicsDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
-			{ frameResources.graphicsCommandList->SetGraphicsRootCBV(param, va); },
+			{ RecordingList(frameResources)->SetGraphicsRootCBV(param, va); },
 			"SetConstantBufferByName: no CBV binding found with the given name.",
 			false);
 }
@@ -563,9 +659,9 @@ void D3D12RenderContext::SetComputeSRV(uint32_t shaderRegister, ResourceHandle r
 			[shaderRegister](const ReflectedRootBinding &b)
 			{ return ByRegister(b, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, shaderRegister); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
-			{ frameResources.graphicsCommandList->SetComputeDescriptorTable(param, handle); },
+			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
-			{ frameResources.graphicsCommandList->SetComputeRootSRV(param, va); },
+			{ RecordingList(frameResources)->SetComputeRootSRV(param, va); },
 			"SetComputeSRV: no SRV binding found at the given shader register.");
 }
 
@@ -583,9 +679,9 @@ void D3D12RenderContext::SetComputeUAV(uint32_t shaderRegister, ResourceHandle r
 			[shaderRegister](const ReflectedRootBinding &b)
 			{ return ByRegister(b, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, shaderRegister); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
-			{ frameResources.graphicsCommandList->SetComputeDescriptorTable(param, handle); },
+			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
-			{ frameResources.graphicsCommandList->SetComputeRootUAV(param, va); },
+			{ RecordingList(frameResources)->SetComputeRootUAV(param, va); },
 			"SetComputeUAV: no UAV binding found at the given shader register.");
 }
 
@@ -603,9 +699,9 @@ void D3D12RenderContext::SetComputeConstantBuffer(uint32_t shaderRegister, Resou
 			[shaderRegister](const ReflectedRootBinding &b)
 			{ return ByRegister(b, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, shaderRegister); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
-			{ frameResources.graphicsCommandList->SetComputeDescriptorTable(param, handle); },
+			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
-			{ frameResources.graphicsCommandList->SetComputeRootCBV(param, va); },
+			{ RecordingList(frameResources)->SetComputeRootCBV(param, va); },
 			"SetComputeConstantBuffer: no CBV binding found at the given shader register.");
 }
 
@@ -622,9 +718,9 @@ void D3D12RenderContext::SetComputeSRVByName(const std::string &name, ResourceHa
 			resource,
 			[&name](const ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, name); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
-			{ frameResources.graphicsCommandList->SetComputeDescriptorTable(param, handle); },
+			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
-			{ frameResources.graphicsCommandList->SetComputeRootSRV(param, va); },
+			{ RecordingList(frameResources)->SetComputeRootSRV(param, va); },
 			"SetComputeSRVByName: no SRV binding found with the given name.",
 			false);
 }
@@ -642,9 +738,9 @@ void D3D12RenderContext::SetComputeUAVByName(const std::string &name, ResourceHa
 			resource,
 			[&name](const ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, name); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
-			{ frameResources.graphicsCommandList->SetComputeDescriptorTable(param, handle); },
+			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
-			{ frameResources.graphicsCommandList->SetComputeRootUAV(param, va); },
+			{ RecordingList(frameResources)->SetComputeRootUAV(param, va); },
 			"SetComputeUAVByName: no UAV binding found with the given name.",
 			false);
 }
@@ -680,9 +776,9 @@ void D3D12RenderContext::SetComputeConstantBufferByName(const std::string &name,
 			resource,
 			[&name](const ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, name); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
-			{ frameResources.graphicsCommandList->SetComputeDescriptorTable(param, handle); },
+			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
-			{ frameResources.graphicsCommandList->SetComputeRootCBV(param, va); },
+			{ RecordingList(frameResources)->SetComputeRootCBV(param, va); },
 			"SetComputeConstantBufferByName: no CBV binding found with the given name.",
 			false);
 }
@@ -753,9 +849,9 @@ void D3D12RenderContext::SetRaytracingSRV(uint32_t shaderRegister, ResourceHandl
 			[shaderRegister](const ReflectedRootBinding &b)
 			{ return ByRegister(b, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, shaderRegister); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
-			{ frameResources.graphicsCommandList->SetComputeDescriptorTable(param, handle); },
+			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
-			{ frameResources.graphicsCommandList->SetComputeRootSRV(param, va); },
+			{ RecordingList(frameResources)->SetComputeRootSRV(param, va); },
 			"SetRaytracingSRV: no SRV binding found at the given shader register.");
 }
 
@@ -773,9 +869,9 @@ void D3D12RenderContext::SetRaytracingUAV(uint32_t shaderRegister, ResourceHandl
 			[shaderRegister](const ReflectedRootBinding &b)
 			{ return ByRegister(b, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, shaderRegister); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
-			{ frameResources.graphicsCommandList->SetComputeDescriptorTable(param, handle); },
+			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
-			{ frameResources.graphicsCommandList->SetComputeRootUAV(param, va); },
+			{ RecordingList(frameResources)->SetComputeRootUAV(param, va); },
 			"SetRaytracingUAV: no UAV binding found at the given shader register.");
 }
 
@@ -793,9 +889,9 @@ void D3D12RenderContext::SetRaytracingConstantBuffer(uint32_t shaderRegister, Re
 			[shaderRegister](const ReflectedRootBinding &b)
 			{ return ByRegister(b, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, shaderRegister); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
-			{ frameResources.graphicsCommandList->SetComputeDescriptorTable(param, handle); },
+			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
-			{ frameResources.graphicsCommandList->SetComputeRootCBV(param, va); },
+			{ RecordingList(frameResources)->SetComputeRootCBV(param, va); },
 			"SetRaytracingConstantBuffer: no CBV binding found at the given shader register.");
 }
 
@@ -812,9 +908,9 @@ void D3D12RenderContext::SetRaytracingSRVByName(const std::string &name, Resourc
 			resource,
 			[&name](const ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, name); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
-			{ frameResources.graphicsCommandList->SetComputeDescriptorTable(param, handle); },
+			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
-			{ frameResources.graphicsCommandList->SetComputeRootSRV(param, va); },
+			{ RecordingList(frameResources)->SetComputeRootSRV(param, va); },
 			"SetRaytracingSRVByName: no SRV binding found with the given name.",
 			false);
 }
@@ -832,9 +928,9 @@ void D3D12RenderContext::SetRaytracingUAVByName(const std::string &name, Resourc
 			resource,
 			[&name](const ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, name); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
-			{ frameResources.graphicsCommandList->SetComputeDescriptorTable(param, handle); },
+			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
-			{ frameResources.graphicsCommandList->SetComputeRootUAV(param, va); },
+			{ RecordingList(frameResources)->SetComputeRootUAV(param, va); },
 			"SetRaytracingUAVByName: no UAV binding found with the given name.",
 			false);
 }
@@ -852,9 +948,9 @@ void D3D12RenderContext::SetRaytracingConstantBufferByName(const std::string &na
 			resource,
 			[&name](const ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, name); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
-			{ frameResources.graphicsCommandList->SetComputeDescriptorTable(param, handle); },
+			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
-			{ frameResources.graphicsCommandList->SetComputeRootCBV(param, va); },
+			{ RecordingList(frameResources)->SetComputeRootCBV(param, va); },
 			"SetRaytracingConstantBufferByName: no CBV binding found with the given name.",
 			false);
 }
@@ -896,19 +992,19 @@ void D3D12RenderContext::SetRaytracingScalarByName(const std::string &name, cons
 void D3D12RenderContext::SetDescriptorHeaps()
 {
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
-	frameResources.graphicsCommandList->SetDescriptorHeaps(resourceDescriptorHeap_.get());
+	RecordingList(frameResources)->SetDescriptorHeaps(resourceDescriptorHeap_.get());
 }
 
 void D3D12RenderContext::BeginEvent(const std::string &label)
 {
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
-	frameResources.graphicsCommandList->BeginEvent(label.c_str());
+	RecordingList(frameResources)->BeginEvent(label.c_str());
 }
 
 void D3D12RenderContext::EndEvent()
 {
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
-	frameResources.graphicsCommandList->EndEvent();
+	RecordingList(frameResources)->EndEvent();
 }
 
 void D3D12RenderContext::BeginProfileScope(const std::string &name)
@@ -950,16 +1046,19 @@ void D3D12RenderContext::SetRenderTargets(const Resource *renderTargets,
 
 	assert(numRenderTargets <= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
 	std::array<D3D12Resource *, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rtvResources{};
+	std::array<uint32_t, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rtvMips{};
 	for (uint i = 0; i < numRenderTargets; ++i)
 	{
 		assert(renderTargets[i].kind == ResourceKind::Texture);
 		rtvResources[i] = static_cast<D3D12Resource *>(renderTargets[i].ptr);
+		rtvMips[i] = renderTargets[i].mip;
 	}
 
 	assert(depthStencil.kind == ResourceKind::Unknown || depthStencil.kind == ResourceKind::Texture);
 	D3D12Resource *dsvResource = static_cast<D3D12Resource *>(depthStencil.ptr);
 
-	frameResources.graphicsCommandList->SetRenderTargets(numRenderTargets, rtvResources.data(), dsvResource, readOnly);
+	RecordingList(frameResources)
+			->SetRenderTargets(numRenderTargets, rtvResources.data(), dsvResource, readOnly, rtvMips.data(), depthStencil.mip);
 }
 
 void D3D12RenderContext::ClearRenderTarget(Resource renderTarget, float clearColour[4])
@@ -969,7 +1068,7 @@ void D3D12RenderContext::ClearRenderTarget(Resource renderTarget, float clearCol
 	assert(renderTarget.kind == ResourceKind::Texture);
 	D3D12Resource *rtvResource = static_cast<D3D12Resource *>(renderTarget.ptr);
 
-	frameResources.graphicsCommandList->ClearRenderTarget(rtvResource, clearColour);
+	RecordingList(frameResources)->ClearRenderTarget(rtvResource, clearColour, 0, nullptr, renderTarget.mip);
 }
 
 void D3D12RenderContext::ClearDepthStencil(Resource depthStencil, float depth, uint8_t stencil)
@@ -979,7 +1078,8 @@ void D3D12RenderContext::ClearDepthStencil(Resource depthStencil, float depth, u
 	assert(depthStencil.kind == ResourceKind::Texture);
 	D3D12Resource *dsvResource = static_cast<D3D12Resource *>(depthStencil.ptr);
 
-	frameResources.graphicsCommandList->ClearDepthStencil(dsvResource, D3D12_CLEAR_FLAG_DEPTH, depth, stencil);
+	RecordingList(frameResources)
+			->ClearDepthStencil(dsvResource, D3D12_CLEAR_FLAG_DEPTH, depth, stencil, 0, nullptr, depthStencil.mip);
 }
 
 void D3D12RenderContext::ClearUAVBufferUint(ResourceHandle handle, uint32_t clearValue)
@@ -1000,15 +1100,17 @@ void D3D12RenderContext::ClearUAVBufferUint(ResourceHandle handle, uint32_t clea
 	const DescriptorHandle gpuClearHandle = resourceDescriptorHeap_->AllocateDescriptor();
 	resourceDescriptorHeap_->CreateUAVAt(static_cast<uint32_t>(gpuClearHandle), entry.resourcePtr, uavDesc);
 	cpuOnlyDescriptorHeap_->CreateUAVAt(static_cast<uint32_t>(gpuClearHandle), entry.resourcePtr, uavDesc);
+	// The clear needs the shader visible descriptor to match now, not only after the submit's flush.
+	resourceDescriptorHeap_->Flush();
 
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
 	const uint32_t values[4] = { clearValue, clearValue, clearValue, clearValue };
-	frameResources.graphicsCommandList->ClearUnorderedAccessViewUint(resourceDescriptorHeap_.get(),
-																	 gpuClearHandle,
-																	 cpuOnlyDescriptorHeap_.get(),
-																	 gpuClearHandle,
-																	 entry.resourcePtr,
-																	 values);
+	RecordingList(frameResources)->ClearUnorderedAccessViewUint(resourceDescriptorHeap_.get(),
+																	  gpuClearHandle,
+																	  cpuOnlyDescriptorHeap_.get(),
+																	  gpuClearHandle,
+																	  entry.resourcePtr,
+																	  values);
 }
 
 void D3D12RenderContext::SetViewport(const Viewport &viewport)
@@ -1022,7 +1124,7 @@ void D3D12RenderContext::SetViewport(const Viewport &viewport)
 										viewport.minDepth,
 										viewport.maxDepth };
 
-	frameResources.graphicsCommandList->SetViewport(d3dViewport);
+	RecordingList(frameResources)->SetViewport(d3dViewport);
 }
 
 void D3D12RenderContext::SetScissorRect(const ScissorRect &scissorRect)
@@ -1034,7 +1136,7 @@ void D3D12RenderContext::SetScissorRect(const ScissorRect &scissorRect)
 									   static_cast<LONG>(scissorRect.width),
 									   static_cast<LONG>(scissorRect.height) };
 
-	frameResources.graphicsCommandList->SetScissorRect(d3dScissorRect);
+	RecordingList(frameResources)->SetScissorRect(d3dScissorRect);
 }
 
 void D3D12RenderContext::SetGraphics32BitConstants(const void *data, uint32_t num32BitValues)
@@ -1051,7 +1153,7 @@ void D3D12RenderContext::SetGraphics32BitConstants(const void *data, uint32_t nu
 				"SetGraphics32BitConstants: bound pipeline has no g_PushConstants/pushConstants buffer.");
 	}
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
-	frameResources.graphicsCommandList->SetGraphics32BitConstants(rootParameterIndex, num32BitValues, data, 0);
+	RecordingList(frameResources)->SetGraphics32BitConstants(rootParameterIndex, num32BitValues, data, 0);
 	MarkRootParameterSet(currentGraphicsPipeline_->GetReflectedRootSignature(), rootParameterIndex);
 }
 
@@ -1077,14 +1179,14 @@ static D3D12_PRIMITIVE_TOPOLOGY TranslatePrimitiveTopology(PrimitiveTopology top
 void D3D12RenderContext::SetPrimitiveTopology(PrimitiveTopology topology)
 {
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
-	frameResources.graphicsCommandList->SetPrimitiveTopology(TranslatePrimitiveTopology(topology));
+	RecordingList(frameResources)->SetPrimitiveTopology(TranslatePrimitiveTopology(topology));
 }
 
 void D3D12RenderContext::Draw(uint vertexCount)
 {
 	ValidateRootParameters("Draw");
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
-	frameResources.graphicsCommandList->DrawInstanced(vertexCount, 1, 0, 0);
+	RecordingList(frameResources)->DrawInstanced(vertexCount, 1, 0, 0);
 }
 
 void D3D12RenderContext::DispatchMesh(uint32_t threadGroupCountX,
@@ -1093,7 +1195,7 @@ void D3D12RenderContext::DispatchMesh(uint32_t threadGroupCountX,
 {
 	ValidateRootParameters("DispatchMesh");
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
-	frameResources.graphicsCommandList->DispatchMesh(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+	RecordingList(frameResources)->DispatchMesh(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 }
 
 PipelineHandle D3D12RenderContext::CreateGraphicsPipeline(const std::string &shaderPath,
@@ -1134,7 +1236,7 @@ void D3D12RenderContext::SetComputePipeline(PipelineHandle pipelineHandle)
 	}
 
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
-	frameResources.graphicsCommandList->SetComputePipeline(it->second.get());
+	RecordingList(frameResources)->SetComputePipeline(it->second.get());
 	currentComputePipeline_ = it->second.get();
 
 	lastBoundPipelineKind_ = PipelineKind::Compute;
@@ -1144,14 +1246,14 @@ void D3D12RenderContext::SetComputePipeline(PipelineHandle pipelineHandle)
 			currentComputePipeline_->GetReflectedRootSignature(),
 			resourceDescriptorHeap_->GetGPUDescriptorHandleForHeapStart(),
 			[&](uint32_t param, GPUDescriptorHandle handle)
-			{ frameResources.graphicsCommandList->SetComputeDescriptorTable(param, handle); });
+			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); });
 }
 
 void D3D12RenderContext::Dispatch(uint32_t threadGroupCountX, uint32_t threadGroupCountY, uint32_t threadGroupCountZ)
 {
 	ValidateRootParameters("Dispatch");
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
-	frameResources.graphicsCommandList->Dispatch(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+	RecordingList(frameResources)->Dispatch(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 }
 
 void D3D12RenderContext::SetCompute32BitConstants(const void *data, uint32_t num32BitValues)
@@ -1167,7 +1269,7 @@ void D3D12RenderContext::SetCompute32BitConstants(const void *data, uint32_t num
 				"SetCompute32BitConstants: bound pipeline has no g_PushConstants/pushConstants buffer.");
 	}
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
-	frameResources.graphicsCommandList->SetCompute32BitConstants(rootParameterIndex, num32BitValues, data, 0);
+	RecordingList(frameResources)->SetCompute32BitConstants(rootParameterIndex, num32BitValues, data, 0);
 	MarkRootParameterSet(currentComputePipeline_->GetReflectedRootSignature(), rootParameterIndex);
 }
 
@@ -1185,7 +1287,7 @@ void D3D12RenderContext::SetRaytracing32BitConstants(const void *data, uint32_t 
 				"SetRaytracing32BitConstants: bound pipeline has no g_PushConstants/pushConstants buffer.");
 	}
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
-	frameResources.graphicsCommandList->SetCompute32BitConstants(rootParameterIndex, num32BitValues, data, 0);
+	RecordingList(frameResources)->SetCompute32BitConstants(rootParameterIndex, num32BitValues, data, 0);
 	MarkRootParameterSet(currentRaytracingPipeline_->GetReflectedRootSignature(), rootParameterIndex);
 }
 
@@ -1232,7 +1334,7 @@ void D3D12RenderContext::SetRaytracingPipeline(PipelineHandle pipelineHandle)
 	}
 
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
-	frameResources.graphicsCommandList->SetRaytracingPipeline(it->second.get());
+	RecordingList(frameResources)->SetRaytracingPipeline(it->second.get());
 	currentRaytracingPipeline_ = it->second.get();
 
 	lastBoundPipelineKind_ = PipelineKind::Raytracing;
@@ -1243,7 +1345,7 @@ void D3D12RenderContext::SetRaytracingPipeline(PipelineHandle pipelineHandle)
 			currentRaytracingPipeline_->GetReflectedRootSignature(),
 			resourceDescriptorHeap_->GetGPUDescriptorHandleForHeapStart(),
 			[&](uint32_t param, GPUDescriptorHandle handle)
-			{ frameResources.graphicsCommandList->SetComputeDescriptorTable(param, handle); });
+			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); });
 }
 
 PipelineHandle D3D12RenderContext::CreateRaytracingPipeline(const std::string &shaderPath,
@@ -1423,7 +1525,7 @@ void D3D12RenderContext::DispatchRays(ShaderTableHandle table, uint32_t width, u
 	desc.Depth = depth;
 
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
-	frameResources.graphicsCommandList->DispatchRays(desc);
+	RecordingList(frameResources)->DispatchRays(desc);
 }
 
 void D3D12RenderContext::SubmitComputeAndWait(const std::function<void(D3D12CommandList &)> &record)
@@ -1637,11 +1739,11 @@ void D3D12RenderContext::BuildAccelerationStructure(AccelerationStructureHandle 
 	AccelerationStructureEntry &entry = it->second;
 	if (entry.kind == AccelerationStructureKind::BLAS)
 	{
-		entry.blas->Build(frameResources.graphicsCommandList.get());
+		entry.blas->Build(RecordingList(frameResources));
 	}
 	else if (entry.kind == AccelerationStructureKind::TLAS)
 	{
-		entry.tlas->Build(frameResources.graphicsCommandList.get());
+		entry.tlas->Build(RecordingList(frameResources));
 	}
 	else
 	{
@@ -1790,10 +1892,37 @@ ResourceHandle D3D12RenderContext::GetAccelerationStructureSRV(AccelerationStruc
 	return resourceHandle;
 }
 
+ResourceHandle D3D12RenderContext::GetAccelerationStructureResource(AccelerationStructureHandle handle)
+{
+	auto it = accelerationStructures_.find(handle);
+	if (it == accelerationStructures_.end() || it->second.kind == AccelerationStructureKind::OpacityMicromapArray)
+	{
+		throw std::runtime_error("GetAccelerationStructureResource: handle does not refer to a BLAS or TLAS.");
+	}
+	AccelerationStructureEntry &entry = it->second;
+	if (entry.kind == AccelerationStructureKind::TLAS)
+	{
+		return GetAccelerationStructureSRV(handle);
+	}
+
+	if (entry.srvResourceHandle == InvalidResourceHandle)
+	{
+		// No descriptor: a BLAS is only ever reached through a TLAS.
+		entry.srvResourceHandle = nextResourceHandle_++;
+		ResourceEntry &resourceEntry = resources_[entry.srvResourceHandle];
+		resourceEntry.isBuffer = true;
+		resourceEntry.currentLayout = ResourceLayout::Undefined;
+		resourceEntry.currentSync = ResourceSync::None;
+		resourceEntry.currentAccess = ResourceAccess::NoAccess;
+	}
+	resources_[entry.srvResourceHandle].resourcePtr = entry.blas->GetResource();
+	return entry.srvResourceHandle;
+}
+
 void D3D12RenderContext::UAVBarrierForAccelerationStructures()
 {
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
-	frameResources.graphicsCommandList->EmitUAVBarrier();
+	RecordingList(frameResources)->EmitUAVBarrier();
 }
 
 void D3D12RenderContext::DestroyAccelerationStructure(AccelerationStructureHandle handle)
@@ -1902,7 +2031,7 @@ void D3D12RenderContext::ExecuteIndirect(CommandSignatureHandle signature,
 	}
 
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
-	frameResources.graphicsCommandList->ExecuteIndirect(signatureIt->second.Get(),
+	RecordingList(frameResources)->ExecuteIndirect(signatureIt->second.Get(),
 														maxCommandCount,
 														argumentIt->second.resourcePtr->GetResource(),
 														static_cast<UINT>(argumentBufferOffset),
@@ -2126,9 +2255,7 @@ DescriptorHandle D3D12RenderContext::CreateBufferViewDescriptor(D3D12Resource *r
 	throw std::runtime_error("Invalid ResourceViewType.");
 }
 
-ResourceHandle D3D12RenderContext::CreateTextureResourceAndView(const TextureDesc &desc,
-																ResourceViewType viewType,
-																D3D12Texture **outTexture)
+static D3D12_RESOURCE_DESC1 MakeTextureResourceDesc(const TextureDesc &desc)
 {
 	const bool isCube = desc.dimension == TextureDimension::TextureCube;
 
@@ -2143,11 +2270,62 @@ ResourceHandle D3D12RenderContext::CreateTextureResourceAndView(const TextureDes
 	resourceDesc.SampleDesc = { 1, 0 };
 	resourceDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 	resourceDesc.Flags = TranslateUsageFlags(desc.usageFlags);
+	return resourceDesc;
+}
+
+// Null unless the texture is a render target or depth stencil.
+static const D3D12_CLEAR_VALUE *MakeClearValue(const TextureDesc &desc,
+											   const D3D12_RESOURCE_DESC1 &resourceDesc,
+											   D3D12_CLEAR_VALUE &storage)
+{
+	storage = {};
+	if (resourceDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+	{
+		switch (resourceDesc.Format)
+		{
+		case DXGI_FORMAT_R32_TYPELESS: storage.Format = DXGI_FORMAT_D32_FLOAT; break;
+		case DXGI_FORMAT_R24G8_TYPELESS: storage.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; break;
+		default: storage.Format = resourceDesc.Format; break;
+		}
+		storage.DepthStencil.Depth = desc.clearValue.depth;
+		return &storage;
+	}
+	if (resourceDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+	{
+		storage.Format = resourceDesc.Format;
+		std::memcpy(storage.Color, desc.clearValue.colour, sizeof(storage.Color));
+		return &storage;
+	}
+	return nullptr;
+}
+
+static D3D12_RESOURCE_DESC1 MakeBufferResourceDesc(const BufferDesc &desc)
+{
+	D3D12_RESOURCE_DESC1 resourceDesc = {};
+	resourceDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	resourceDesc.Width = desc.sizeInBytes;
+	resourceDesc.Height = 1;
+	resourceDesc.DepthOrArraySize = 1;
+	resourceDesc.MipLevels = 1;
+	resourceDesc.Format = DXGI_FORMAT_UNKNOWN;
+	resourceDesc.SampleDesc = { 1, 0 };
+	resourceDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	resourceDesc.Flags = TranslateUsageFlags(desc.usageFlags);
+	return resourceDesc;
+}
+
+ResourceHandle D3D12RenderContext::CreateTextureResourceAndView(const TextureDesc &desc,
+																ResourceViewType viewType,
+																D3D12Texture **outTexture)
+{
+	const D3D12_RESOURCE_DESC1 resourceDesc = MakeTextureResourceDesc(desc);
+	D3D12_CLEAR_VALUE clearValue;
 
 	std::unique_ptr<D3D12Texture> texture =
 			device_->CreateTexture(resourceDesc,
 								   D3D12_HEAP_TYPE_DEFAULT,
-								   static_cast<D3D12_BARRIER_LAYOUT>(desc.initialLayout));
+								   static_cast<D3D12_BARRIER_LAYOUT>(desc.initialLayout),
+								   MakeClearValue(desc, resourceDesc, clearValue));
 	if (!desc.debugName.empty())
 	{
 		texture->SetName(desc.debugName);
@@ -2177,16 +2355,7 @@ ResourceHandle D3D12RenderContext::CreateBufferResourceAndView(const BufferDesc 
 															   ResourceViewType viewType,
 															   D3D12Buffer **outBuffer)
 {
-	D3D12_RESOURCE_DESC1 resourceDesc = {};
-	resourceDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-	resourceDesc.Width = desc.sizeInBytes;
-	resourceDesc.Height = 1;
-	resourceDesc.DepthOrArraySize = 1;
-	resourceDesc.MipLevels = 1;
-	resourceDesc.Format = DXGI_FORMAT_UNKNOWN;
-	resourceDesc.SampleDesc = { 1, 0 };
-	resourceDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-	resourceDesc.Flags = TranslateUsageFlags(desc.usageFlags);
+	const D3D12_RESOURCE_DESC1 resourceDesc = MakeBufferResourceDesc(desc);
 
 	std::unique_ptr<D3D12Buffer> buffer = device_->CreateBuffer(resourceDesc,
 																D3D12_HEAP_TYPE_DEFAULT,
@@ -2616,7 +2785,7 @@ void D3D12RenderContext::CopyTexture(ResourceHandle dstHandle, ResourceHandle sr
 	}
 
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
-	frameResources.graphicsCommandList->CopyResource(dstIt->second.resourcePtr, srcIt->second.resourcePtr);
+	RecordingList(frameResources)->CopyResource(dstIt->second.resourcePtr, srcIt->second.resourcePtr);
 }
 
 void D3D12RenderContext::CopyBufferRegion(ResourceHandle dstHandle,
@@ -2633,11 +2802,8 @@ void D3D12RenderContext::CopyBufferRegion(ResourceHandle dstHandle,
 	}
 
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
-	frameResources.graphicsCommandList->CopyBufferRegion(dstIt->second.resourcePtr,
-														 dstOffset,
-														 srcIt->second.resourcePtr,
-														 srcOffset,
-														 sizeInBytes);
+	RecordingList(frameResources)->CopyBufferRegion(
+			dstIt->second.resourcePtr, dstOffset, srcIt->second.resourcePtr, srcOffset, sizeInBytes);
 }
 
 std::unique_ptr<ITextureCompressor> D3D12RenderContext::CreateTextureCompressor()
@@ -2710,6 +2876,12 @@ ResourceViewInfo D3D12RenderContext::GetResourceViewInfo(ResourceHandle handle) 
 	}
 
 	const ResourceEntry &entry = it->second;
+	if (entry.descriptorIndex == InvalidDescriptorHandle)
+	{
+		ResourceViewInfo info;
+		info.handle = handle; // view-less resource, e.g. a readback buffer
+		return info;
+	}
 	const CPUDescriptorHandle cpuHandle = resourceDescriptorHeap_->GetCPUDescriptorHandle(entry.descriptorIndex);
 	const GPUDescriptorHandle gpuHandle = resourceDescriptorHeap_->GetGPUDescriptorHandle(entry.descriptorIndex);
 
@@ -2732,6 +2904,26 @@ Resource D3D12RenderContext::GetResource(ResourceHandle handle) const
 	return Resource{ it->second.resourcePtr, it->second.isBuffer ? ResourceKind::Buffer : ResourceKind::Texture };
 }
 
+TextureDesc D3D12RenderContext::GetTextureDesc(ResourceHandle handle) const
+{
+	auto it = resources_.find(handle);
+	if (it == resources_.end() || it->second.isBuffer)
+	{
+		throw std::runtime_error("GetTextureDesc: invalid or non-texture resource handle.");
+	}
+	const D3D12_RESOURCE_DESC native = it->second.resourcePtr->GetResource()->GetDesc();
+	TextureDesc desc;
+	desc.dimension = native.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D	  ? TextureDimension::Texture1D
+					 : native.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? TextureDimension::Texture3D
+																			  : TextureDimension::Texture2D;
+	desc.width = static_cast<uint>(native.Width);
+	desc.height = native.Height;
+	desc.depthOrArraySize = native.DepthOrArraySize;
+	desc.mipLevels = native.MipLevels;
+	desc.format = static_cast<Format>(native.Format);
+	return desc;
+}
+
 void D3D12RenderContext::TransitionResource(ResourceHandle handle,
 											ResourceLayout newLayout,
 											ResourceSync newSync,
@@ -2748,7 +2940,7 @@ void D3D12RenderContext::TransitionResource(ResourceHandle handle,
 
 	if (entry.isBuffer)
 	{
-		frameResources.graphicsCommandList->SetBufferBarrier(entry.resourcePtr,
+		RecordingList(frameResources)->SetBufferBarrier(entry.resourcePtr,
 															 static_cast<D3D12_BARRIER_SYNC>(entry.currentSync),
 															 static_cast<D3D12_BARRIER_ACCESS>(entry.currentAccess),
 															 static_cast<D3D12_BARRIER_SYNC>(newSync),
@@ -2756,7 +2948,7 @@ void D3D12RenderContext::TransitionResource(ResourceHandle handle,
 	}
 	else
 	{
-		frameResources.graphicsCommandList->SetTextureBarrier(entry.resourcePtr,
+		RecordingList(frameResources)->SetTextureBarrier(entry.resourcePtr,
 															  static_cast<D3D12_BARRIER_LAYOUT>(entry.currentLayout),
 															  static_cast<D3D12_BARRIER_SYNC>(entry.currentSync),
 															  static_cast<D3D12_BARRIER_ACCESS>(entry.currentAccess),
@@ -2776,7 +2968,7 @@ void D3D12RenderContext::GlobalBarrier(ResourceSync syncBefore,
 									   ResourceAccess accessAfter)
 {
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
-	frameResources.graphicsCommandList->SetGlobalBarrier(static_cast<D3D12_BARRIER_SYNC>(syncBefore),
+	RecordingList(frameResources)->SetGlobalBarrier(static_cast<D3D12_BARRIER_SYNC>(syncBefore),
 														 static_cast<D3D12_BARRIER_ACCESS>(accessBefore),
 														 static_cast<D3D12_BARRIER_SYNC>(syncAfter),
 														 static_cast<D3D12_BARRIER_ACCESS>(accessAfter));
@@ -2824,4 +3016,307 @@ void D3D12RenderContext::RegisterSwapchainBackBuffers()
 
 		backBufferHandles_.push_back(handle);
 	}
+}
+
+ResourceHandle D3D12RenderContext::RegisterResource(std::unique_ptr<D3D12Resource> resource,
+													bool isBuffer,
+													DescriptorHandle descriptorIndex,
+													void *mappedData)
+{
+	const ResourceHandle handle = nextResourceHandle_++;
+	ResourceEntry &entry = resources_[handle];
+	entry.resourcePtr = resource.get();
+	entry.ownedResource = std::move(resource);
+	entry.isBuffer = isBuffer;
+	entry.mappedData = mappedData;
+	entry.descriptorIndex = descriptorIndex;
+	entry.currentLayout = ResourceLayout::Undefined;
+	entry.currentSync = ResourceSync::None;
+	entry.currentAccess = ResourceAccess::NoAccess;
+	return handle;
+}
+
+void D3D12RenderContext::RecordBarriers(std::span<const ResourceTransitionDesc> barriers)
+{
+	if (barriers.empty())
+	{
+		return;
+	}
+
+	std::vector<D3D12_GLOBAL_BARRIER> globalBarriers;
+	std::vector<D3D12_BUFFER_BARRIER> bufferBarriers;
+	std::vector<D3D12_TEXTURE_BARRIER> textureBarriers;
+
+	for (const ResourceTransitionDesc &barrier: barriers)
+	{
+		const auto syncBefore = static_cast<D3D12_BARRIER_SYNC>(barrier.syncBefore);
+		const auto syncAfter = static_cast<D3D12_BARRIER_SYNC>(barrier.syncAfter);
+		const auto accessBefore = static_cast<D3D12_BARRIER_ACCESS>(barrier.accessBefore);
+		const auto accessAfter = static_cast<D3D12_BARRIER_ACCESS>(barrier.accessAfter);
+
+		if (barrier.resource == InvalidResourceHandle)
+		{
+			globalBarriers.push_back({ syncBefore, syncAfter, accessBefore, accessAfter });
+			continue;
+		}
+
+		auto it = resources_.find(barrier.resource);
+		if (it == resources_.end())
+		{
+			throw std::runtime_error("RecordBarriers: invalid resource handle.");
+		}
+		ResourceEntry &entry = it->second;
+
+		if (entry.isBuffer)
+		{
+			D3D12_BUFFER_BARRIER b = {};
+			b.SyncBefore = syncBefore;
+			b.SyncAfter = syncAfter;
+			b.AccessBefore = accessBefore;
+			b.AccessAfter = accessAfter;
+			b.pResource = entry.resourcePtr->GetResource();
+			b.Offset = 0;
+			b.Size = UINT64_MAX;
+			bufferBarriers.push_back(b);
+		}
+		else
+		{
+			D3D12_TEXTURE_BARRIER b = {};
+			b.SyncBefore = syncBefore;
+			b.SyncAfter = syncAfter;
+			b.AccessBefore = accessBefore;
+			b.AccessAfter = accessAfter;
+			b.LayoutBefore = static_cast<D3D12_BARRIER_LAYOUT>(barrier.layoutBefore);
+			b.LayoutAfter = static_cast<D3D12_BARRIER_LAYOUT>(barrier.layoutAfter);
+			b.pResource = entry.resourcePtr->GetResource();
+			if (barrier.subresource == UINT32_MAX)
+			{
+				b.Subresources.IndexOrFirstMipLevel = 0xffffffff; // every subresource
+			}
+			else
+			{
+				const D3D12_RESOURCE_DESC native = b.pResource->GetDesc();
+				D3D12_FEATURE_DATA_FORMAT_INFO formatInfo = { native.Format, 1 };
+				device_->GetNativeDevice()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &formatInfo, sizeof(formatInfo));
+				b.Subresources.IndexOrFirstMipLevel = barrier.subresource;
+				b.Subresources.NumMipLevels = 1;
+				b.Subresources.FirstArraySlice = 0;
+				b.Subresources.NumArraySlices =
+						native.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : native.DepthOrArraySize;
+				b.Subresources.FirstPlane = 0;
+				b.Subresources.NumPlanes = formatInfo.PlaneCount;
+			}
+			// Render targets and depth buffers must be initialised before first use; a discard from
+			// UNDEFINED does that, which matters for placed (aliased) resources.
+			if (barrier.layoutBefore == ResourceLayout::Undefined &&
+				(barrier.layoutAfter == ResourceLayout::RenderTarget ||
+				 barrier.layoutAfter == ResourceLayout::DepthStencilWrite))
+			{
+				b.Flags = D3D12_TEXTURE_BARRIER_FLAG_DISCARD;
+			}
+			textureBarriers.push_back(b);
+			// One state is tracked per texture, so a mip barrier sets it too: end with every mip in one state.
+			entry.currentLayout = barrier.layoutAfter;
+		}
+		entry.currentSync = barrier.syncAfter;
+		entry.currentAccess = barrier.accessAfter;
+	}
+
+	D3D12_BARRIER_GROUP groups[3] = {};
+	uint32_t groupCount = 0;
+	if (!globalBarriers.empty())
+	{
+		groups[groupCount].Type = D3D12_BARRIER_TYPE_GLOBAL;
+		groups[groupCount].NumBarriers = static_cast<UINT32>(globalBarriers.size());
+		groups[groupCount].pGlobalBarriers = globalBarriers.data();
+		++groupCount;
+	}
+	if (!bufferBarriers.empty())
+	{
+		groups[groupCount].Type = D3D12_BARRIER_TYPE_BUFFER;
+		groups[groupCount].NumBarriers = static_cast<UINT32>(bufferBarriers.size());
+		groups[groupCount].pBufferBarriers = bufferBarriers.data();
+		++groupCount;
+	}
+	if (!textureBarriers.empty())
+	{
+		groups[groupCount].Type = D3D12_BARRIER_TYPE_TEXTURE;
+		groups[groupCount].NumBarriers = static_cast<UINT32>(textureBarriers.size());
+		groups[groupCount].pTextureBarriers = textureBarriers.data();
+		++groupCount;
+	}
+
+	auto &frameResources = perFrameResources_[currentFrameIndex_];
+	RecordingList(frameResources)->SetBarriers(groupCount, groups);
+}
+
+ResourceState D3D12RenderContext::GetResourceState(ResourceHandle handle) const
+{
+	auto it = resources_.find(handle);
+	if (it == resources_.end())
+	{
+		throw std::runtime_error("GetResourceState: invalid resource handle.");
+	}
+	return ResourceState{ it->second.currentLayout, it->second.currentSync, it->second.currentAccess };
+}
+
+static ResourceAllocationInfo QueryAllocationInfo(ID3D12Device *device, const D3D12_RESOURCE_DESC1 &desc)
+{
+	Microsoft::WRL::ComPtr<ID3D12Device8> device8;
+	if (FAILED(device->QueryInterface(IID_PPV_ARGS(&device8))))
+	{
+		throw std::runtime_error("GetResourceAllocationInfo: ID3D12Device8 is not available.");
+	}
+	const D3D12_RESOURCE_ALLOCATION_INFO info = device8->GetResourceAllocationInfo2(0, 1, &desc, nullptr);
+	return ResourceAllocationInfo{ info.SizeInBytes, info.Alignment };
+}
+
+ResourceAllocationInfo D3D12RenderContext::GetTextureAllocationInfo(const TextureDesc &desc) const
+{
+	return QueryAllocationInfo(device_->GetNativeDevice().Get(), MakeTextureResourceDesc(desc));
+}
+
+ResourceAllocationInfo D3D12RenderContext::GetBufferAllocationInfo(const BufferDesc &desc) const
+{
+	return QueryAllocationInfo(device_->GetNativeDevice().Get(), MakeBufferResourceDesc(desc));
+}
+
+MemoryHeapHandle D3D12RenderContext::CreateMemoryHeap(uint64_t sizeInBytes, const std::string &debugName)
+{
+	D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
+	device_->GetNativeDevice()->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options));
+	if (options.ResourceHeapTier < D3D12_RESOURCE_HEAP_TIER_2)
+	{
+		throw std::runtime_error("CreateMemoryHeap: resource heap tier 2 is required to mix buffers and textures.");
+	}
+
+	constexpr uint64_t kHeapAlignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT; // 64 KiB
+
+	D3D12MA::ALLOCATION_DESC allocDesc = {};
+	allocDesc.HeapType = D3D12_HEAP_TYPE_DEFAULT;
+	allocDesc.ExtraHeapFlags = D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES;
+
+	D3D12_RESOURCE_ALLOCATION_INFO allocInfo = {};
+	allocInfo.SizeInBytes = AlignUp(std::max<uint64_t>(sizeInBytes, 1), kHeapAlignment);
+	allocInfo.Alignment = kHeapAlignment;
+
+	Microsoft::WRL::ComPtr<D3D12MA::Allocation> allocation;
+	const HRESULT hr = device_->GetMemoryAllocator()->AllocateMemory(&allocDesc, &allocInfo, &allocation);
+	if (FAILED(hr))
+	{
+		throw std::runtime_error("CreateMemoryHeap: AllocateMemory failed.");
+	}
+	if (!debugName.empty())
+	{
+		const std::wstring wideName(debugName.begin(), debugName.end());
+		allocation->SetName(wideName.c_str());
+	}
+
+	const MemoryHeapHandle handle = nextMemoryHeapHandle_++;
+	memoryHeaps_[handle] = std::move(allocation);
+	return handle;
+}
+
+void D3D12RenderContext::DestroyMemoryHeap(MemoryHeapHandle heap)
+{
+	memoryHeaps_.erase(heap);
+}
+
+ResourceHandle D3D12RenderContext::CreatePlacedTexture(MemoryHeapHandle heap,
+													   uint64_t offset,
+														 const TextureDesc &desc,
+														 ResourceViewType viewType)
+{
+	auto it = memoryHeaps_.find(heap);
+	if (it == memoryHeaps_.end())
+	{
+		throw std::runtime_error("CreatePlacedTexture: invalid memory heap handle.");
+	}
+
+	const D3D12_RESOURCE_DESC1 resourceDesc = MakeTextureResourceDesc(desc);
+	D3D12_CLEAR_VALUE clearValue;
+	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+	const HRESULT hr = device_->GetMemoryAllocator()->CreateAliasingResource2(it->second.Get(),
+																			  offset,
+																			  &resourceDesc,
+																			  D3D12_BARRIER_LAYOUT_UNDEFINED,
+																			  MakeClearValue(desc, resourceDesc, clearValue),
+																			  0,
+																			  nullptr,
+																			  IID_PPV_ARGS(&resource));
+	if (FAILED(hr))
+	{
+		throw std::runtime_error("CreatePlacedTexture: CreateAliasingResource2 failed.");
+	}
+
+	auto texture = std::make_unique<D3D12Texture>(resource);
+	texture->SetName(desc.debugName);
+	TextureViewDesc viewDesc;
+	viewDesc.format = desc.format;
+	viewDesc.viewType = viewType;
+	viewDesc.dimension = desc.dimension;
+	const DescriptorHandle descriptorIndex = CreateTextureViewDescriptor(texture.get(), viewDesc);
+	return RegisterResource(std::move(texture), false, descriptorIndex);
+}
+
+ResourceHandle D3D12RenderContext::CreatePlacedBuffer(MemoryHeapHandle heap,
+													  uint64_t offset,
+														const BufferDesc &desc,
+														ResourceViewType viewType)
+{
+	auto it = memoryHeaps_.find(heap);
+	if (it == memoryHeaps_.end())
+	{
+		throw std::runtime_error("CreatePlacedBuffer: invalid memory heap handle.");
+	}
+
+	const D3D12_RESOURCE_DESC1 resourceDesc = MakeBufferResourceDesc(desc);
+	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+	const HRESULT hr = device_->GetMemoryAllocator()->CreateAliasingResource2(it->second.Get(),
+																			  offset,
+																			  &resourceDesc,
+																			  D3D12_BARRIER_LAYOUT_UNDEFINED,
+																			  nullptr,
+																			  0,
+																			  nullptr,
+																			  IID_PPV_ARGS(&resource));
+	if (FAILED(hr))
+	{
+		throw std::runtime_error("CreatePlacedBuffer: CreateAliasingResource2 failed.");
+	}
+
+	auto buffer = std::make_unique<D3D12Buffer>(resource);
+	buffer->SetName(desc.debugName);
+	const DescriptorHandle descriptorIndex =
+			CreateBufferViewDescriptor(buffer.get(), viewType, desc.sizeInBytes, desc.structureByteStride);
+	return RegisterResource(std::move(buffer), true, descriptorIndex);
+}
+
+ResourceHandle D3D12RenderContext::CreateReadbackBuffer(const BufferDesc &desc)
+{
+	BufferDesc readbackDesc = desc;
+	readbackDesc.usageFlags = ResourceUsageFlags::None; // readback heaps allow no UAV/RT flags
+	const D3D12_RESOURCE_DESC1 resourceDesc = MakeBufferResourceDesc(readbackDesc);
+
+	std::unique_ptr<D3D12Buffer> buffer =
+			device_->CreateBuffer(resourceDesc, D3D12_HEAP_TYPE_READBACK, D3D12_BARRIER_LAYOUT_UNDEFINED);
+	buffer->SetName(desc.debugName);
+
+	void *mapped = nullptr;
+	const D3D12_RANGE readRange = { 0, static_cast<SIZE_T>(desc.sizeInBytes) };
+	if (FAILED(buffer->GetResource()->Map(0, &readRange, &mapped)))
+	{
+		throw std::runtime_error("CreateReadbackBuffer: Map failed.");
+	}
+	return RegisterResource(std::move(buffer), true, InvalidDescriptorHandle, mapped);
+}
+
+void D3D12RenderContext::ReadReadbackBuffer(ResourceHandle handle, void *dst, uint64_t offset, uint64_t sizeInBytes) const
+{
+	auto it = resources_.find(handle);
+	if (it == resources_.end() || !it->second.mappedData)
+	{
+		throw std::runtime_error("ReadReadbackBuffer: not a readback buffer.");
+	}
+	std::memcpy(dst, static_cast<const uint8_t *>(it->second.mappedData) + offset, sizeInBytes);
 }

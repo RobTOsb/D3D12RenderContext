@@ -6,9 +6,6 @@
 #include <cassert>
 #include <vector>
 
-#undef min
-#undef max
-
 using Microsoft::WRL::ComPtr;
 
 namespace

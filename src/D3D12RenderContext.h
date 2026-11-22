@@ -146,6 +146,7 @@ public:
 	void UpdateTLAS(AccelerationStructureHandle handle, std::span<const TLASInstance> instances) override;
 	void BuildCompactedBLASes(std::span<const AccelerationStructureHandle> handles) override;
 	ResourceHandle GetAccelerationStructureSRV(AccelerationStructureHandle handle) override;
+	ResourceHandle GetAccelerationStructureResource(AccelerationStructureHandle handle) override;
 	void DestroyAccelerationStructure(AccelerationStructureHandle handle) override;
 	void UAVBarrierForAccelerationStructures() override;
 
@@ -212,6 +213,7 @@ public:
 	std::unique_ptr<ITextureCompressor> CreateTextureCompressor() override;
 	ResourceViewInfo GetResourceViewInfo(ResourceHandle handle) const override;
 	Resource GetResource(ResourceHandle handle) const override;
+	TextureDesc GetTextureDesc(ResourceHandle handle) const override;
 	void TransitionResource(ResourceHandle handle,
 							ResourceLayout newLayout,
 							ResourceSync newSync,
@@ -221,6 +223,37 @@ public:
 					   ResourceSync syncAfter,
 					   ResourceAccess accessAfter) override;
 	void DestroyResource(ResourceHandle handle) override;
+
+	void SetRecordingQueue(QueueType queue) override;
+	QueueType GetRecordingQueue() const override
+	{
+		return recordingQueue_;
+	}
+	void BeginQueueCommandList(QueueType queue) override;
+	bool IsQueueCommandListOpen(QueueType queue) const override;
+	QueueSyncPoint SubmitQueue(QueueType queue) override;
+	void QueueWait(QueueType queue, const QueueSyncPoint &point) override;
+	QueueSyncPoint GetLastSyncPoint(QueueType queue) const override;
+	void WaitForSyncPoint(const QueueSyncPoint &point) override;
+
+	void RecordBarriers(std::span<const ResourceTransitionDesc> barriers) override;
+	ResourceState GetResourceState(ResourceHandle handle) const override;
+
+	ResourceAllocationInfo GetTextureAllocationInfo(const TextureDesc &desc) const override;
+	ResourceAllocationInfo GetBufferAllocationInfo(const BufferDesc &desc) const override;
+	MemoryHeapHandle CreateMemoryHeap(uint64_t sizeInBytes, const std::string &debugName = {}) override;
+	void DestroyMemoryHeap(MemoryHeapHandle heap) override;
+	ResourceHandle CreatePlacedTexture(MemoryHeapHandle heap,
+										 uint64_t offset,
+										 const TextureDesc &desc,
+										 ResourceViewType viewType) override;
+	ResourceHandle CreatePlacedBuffer(MemoryHeapHandle heap,
+										uint64_t offset,
+										const BufferDesc &desc,
+										ResourceViewType viewType) override;
+
+	ResourceHandle CreateReadbackBuffer(const BufferDesc &desc) override;
+	void ReadReadbackBuffer(ResourceHandle handle, void *dst, uint64_t offset, uint64_t sizeInBytes) const override;
 
 	void MarkRootParameterSet(const ReflectedRootSignature &rootSignature, uint32_t rootParameterIndex);
 
@@ -371,7 +404,45 @@ private:
 		std::unique_ptr<D3D12CommandList> graphicsCommandList;
 		std::unique_ptr<D3D12Fence> fence;
 		uint64_t fenceValue = 0;
+
+		std::unique_ptr<D3D12CommandAllocator> computeCommandAllocator;
+		std::unique_ptr<D3D12CommandList> computeCommandList;
+		// Compute-queue fence value of this frame's last compute submit: the compute allocator may only
+		// be reset once it is reached.
+		uint64_t computeFenceValue = 0;
+
+		bool listOpen[kQueueTypeCount] = {};
 	};
 
 	std::vector<PerFrameResources> perFrameResources_;
+
+	D3D12CommandList *GetQueueCommandList(PerFrameResources &frameResources, QueueType queue) const
+	{
+		return queue == QueueType::Compute ? frameResources.computeCommandList.get()
+										   : frameResources.graphicsCommandList.get();
+	}
+
+	// The list every recording call writes to: this frame's list for recordingQueue_.
+	D3D12CommandList *RecordingList(PerFrameResources &frameResources) const
+	{
+		return GetQueueCommandList(frameResources, recordingQueue_);
+	}
+
+	D3D12CommandQueue *GetQueue(QueueType queue) const
+	{
+		return queue == QueueType::Compute ? computeQueue_.get() : graphicsQueue_.get();
+	}
+
+	ResourceHandle RegisterResource(std::unique_ptr<D3D12Resource> resource,
+									bool isBuffer,
+									DescriptorHandle descriptorIndex,
+									void *mappedData = nullptr);
+
+	QueueType recordingQueue_ = QueueType::Graphics;
+	// One monotonically increasing fence per queue, signalled by SubmitQueue (and by EndFrame for Graphics).
+	std::unique_ptr<D3D12Fence> queueFences_[kQueueTypeCount];
+	uint64_t queueFenceValues_[kQueueTypeCount] = {};
+
+	std::unordered_map<MemoryHeapHandle, Microsoft::WRL::ComPtr<D3D12MA::Allocation>> memoryHeaps_;
+	MemoryHeapHandle nextMemoryHeapHandle_ = 0;
 };
