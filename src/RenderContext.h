@@ -1,13 +1,12 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
 #include "Typedefs.h"
 
-#include "D3D12GPUProfiler.h"
-#include "D3D12Pipeline.h"
 #include "DirectXTex.h"
 
 enum class RenderAPI
@@ -197,6 +196,229 @@ enum class Format
 	BC7_UNORM_SRGB = 99
 };
 
+// Graphics pipeline state, translated to the backend's own pipeline description at creation.
+enum class GraphicsPipelineType
+{
+	Vertex, // vertex and pixel shaders
+	Mesh // amplification, mesh and pixel shaders
+};
+
+enum class FillMode
+{
+	Solid,
+	Wireframe
+};
+
+enum class CullMode
+{
+	None,
+	Front,
+	Back
+};
+
+enum class CompareFunc
+{
+	Never,
+	Less,
+	Equal,
+	LessEqual,
+	Greater,
+	NotEqual,
+	GreaterEqual,
+	Always
+};
+
+enum class StencilOp
+{
+	Keep,
+	Zero,
+	Replace,
+	IncrementSaturate,
+	DecrementSaturate,
+	Invert,
+	Increment,
+	Decrement
+};
+
+enum class BlendFactor
+{
+	Zero,
+	One,
+	SrcColour,
+	InvSrcColour,
+	SrcAlpha,
+	InvSrcAlpha,
+	DestAlpha,
+	InvDestAlpha,
+	DestColour,
+	InvDestColour,
+	SrcAlphaSaturate,
+	ConstantFactor,
+	InvConstantFactor
+};
+
+enum class BlendOp
+{
+	Add,
+	Subtract,
+	ReverseSubtract,
+	Min,
+	Max
+};
+
+enum class ColourWriteMask : uint8_t
+{
+	None = 0,
+	Red = 1 << 0,
+	Green = 1 << 1,
+	Blue = 1 << 2,
+	Alpha = 1 << 3,
+	All = Red | Green | Blue | Alpha
+};
+
+inline ColourWriteMask operator|(ColourWriteMask a, ColourWriteMask b)
+{
+	return static_cast<ColourWriteMask>(static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
+}
+
+enum class InputClassification
+{
+	PerVertex,
+	PerInstance
+};
+
+struct InputElement
+{
+	const char *semanticName = nullptr;
+	uint32_t semanticIndex = 0;
+	Format format = Format::Unknown;
+	uint32_t inputSlot = 0;
+	uint32_t alignedByteOffset = 0;
+	InputClassification classification = InputClassification::PerVertex;
+	uint32_t instanceDataStepRate = 0;
+};
+
+struct RasterizerStateDesc
+{
+	FillMode fillMode = FillMode::Solid;
+	CullMode cullMode = CullMode::Back;
+	bool frontCounterClockwise = true;
+	int32_t depthBias = 0;
+	float depthBiasClamp = 0.0f;
+	float slopeScaledDepthBias = 0.0f;
+	bool depthClipEnable = true;
+	bool multisampleEnable = false;
+	bool antialiasedLineEnable = false;
+};
+
+struct RenderTargetBlendDesc
+{
+	bool blendEnable = false;
+	BlendFactor srcBlend = BlendFactor::One;
+	BlendFactor destBlend = BlendFactor::Zero;
+	BlendOp blendOp = BlendOp::Add;
+	BlendFactor srcBlendAlpha = BlendFactor::One;
+	BlendFactor destBlendAlpha = BlendFactor::Zero;
+	BlendOp blendOpAlpha = BlendOp::Add;
+	ColourWriteMask writeMask = ColourWriteMask::All;
+};
+
+struct BlendStateDesc
+{
+	bool alphaToCoverageEnable = false;
+	// Empty: renderTarget applies to every target. Otherwise one entry per target, in slot order.
+	RenderTargetBlendDesc renderTarget;
+	std::vector<RenderTargetBlendDesc> perTarget;
+
+	static BlendStateDesc Opaque()
+	{
+		return BlendStateDesc{};
+	}
+
+	static BlendStateDesc AlphaBlend()
+	{
+		BlendStateDesc desc;
+		desc.renderTarget.blendEnable = true;
+		desc.renderTarget.srcBlend = BlendFactor::SrcAlpha;
+		desc.renderTarget.destBlend = BlendFactor::InvSrcAlpha;
+		return desc;
+	}
+
+	// Weighted blended OIT: additive accumulation in target 0, the product of (1 - alpha) in target 1's red channel.
+	static BlendStateDesc WBOITBlend()
+	{
+		RenderTargetBlendDesc accum;
+		accum.blendEnable = true;
+		accum.destBlend = BlendFactor::One;
+		accum.destBlendAlpha = BlendFactor::One;
+
+		RenderTargetBlendDesc reveal;
+		reveal.blendEnable = true;
+		reveal.srcBlend = BlendFactor::Zero;
+		reveal.destBlend = BlendFactor::SrcColour;
+		reveal.srcBlendAlpha = BlendFactor::Zero;
+		reveal.destBlendAlpha = BlendFactor::SrcAlpha;
+		reveal.writeMask = ColourWriteMask::Red;
+
+		BlendStateDesc desc;
+		desc.perTarget = { accum, reveal };
+		return desc;
+	}
+};
+
+struct StencilOpDesc
+{
+	StencilOp failOp = StencilOp::Keep;
+	StencilOp depthFailOp = StencilOp::Keep;
+	StencilOp passOp = StencilOp::Keep;
+	CompareFunc func = CompareFunc::Always;
+};
+
+struct DepthStencilStateDesc
+{
+	bool depthEnable = true;
+	bool depthWrite = true;
+	CompareFunc depthFunc = CompareFunc::Less;
+	bool stencilEnable = false;
+	uint8_t stencilReadMask = 0xFF;
+	uint8_t stencilWriteMask = 0xFF;
+	StencilOpDesc frontFace;
+	StencilOpDesc backFace;
+
+	static DepthStencilStateDesc ReversedZ()
+	{
+		DepthStencilStateDesc desc;
+		desc.depthFunc = CompareFunc::Greater;
+		return desc;
+	}
+};
+
+struct GraphicsPipelineCreateInfo
+{
+	GraphicsPipelineType pipelineType = GraphicsPipelineType::Vertex;
+	RasterizerStateDesc rasterizerState;
+	DepthStencilStateDesc depthStencilState;
+	BlendStateDesc blendState;
+	// Vertex pipelines only.
+	std::vector<InputElement> inputElements;
+	std::vector<Format> renderTargetFormats;
+	Format depthStencilFormat = Format::Unknown;
+	PrimitiveTopology topology = PrimitiveTopology::TriangleList;
+	uint32_t sampleCount = 1;
+	uint32_t sampleQuality = 0;
+};
+
+struct GPUProfileScopeStats
+{
+	std::string name;
+	float lastMs = 0.0f;
+	float averageMs = 0.0f;
+	float medianMs = 0.0f;
+	float minMs = 0.0f;
+	float maxMs = 0.0f;
+	uint32_t sampleCount = 0;
+};
+
 enum class TextureDimension
 {
 	Texture1D,
@@ -269,7 +491,7 @@ static constexpr uint32_t InvalidResourceDescriptorIndex = UINT32_MAX;
 struct ResourceViewInfo
 {
 	ResourceHandle handle = InvalidResourceHandle;
-	DescriptorHandle descriptorIndex = InvalidDescriptorHandle; // raw bindless descriptor-heap slot index
+	uint32_t descriptorIndex = InvalidResourceDescriptorIndex; // raw bindless descriptor-heap slot index
 	uint64_t cpuDescriptorHandle = 0;
 	uint64_t gpuDescriptorHandle = 0;
 };
@@ -520,8 +742,8 @@ public:
 	// Begin with End on the same queue. Scope names are shared by both queues, so keep them distinct.
 	virtual void BeginProfileScope(const std::string &name) = 0;
 	virtual void EndProfileScope() = 0;
-	// Null until the scope has at least one sample.
-	virtual const GPUProfileScopeStats *GetProfileScopeStats(const std::string &name) const = 0;
+	// Empty until the scope has at least one sample.
+	virtual std::optional<GPUProfileScopeStats> GetProfileScopeStats(const std::string &name) const = 0;
 	virtual std::vector<GPUProfileScopeStats> GetAllProfileScopeStats() const = 0;
 	virtual void ResetProfiler() = 0;
 	virtual void SetSRV(uint32_t shaderRegister, ResourceHandle resource) = 0;

@@ -737,7 +737,7 @@ HRESULT GPUEncoder::CompressMip(
 
 	const uint64_t signalValue = ++fenceValue_;
 	D3D12CommandList *lists[] = { cmdList_.get() };
-	SubmitSyncInfo sync{};
+	D3D12SubmitSyncInfo sync{};
 	sync.fence = fence_.get();
 	sync.signalValue = signalValue;
 	sync.waitValues = nullptr;

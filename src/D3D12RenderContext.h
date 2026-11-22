@@ -87,7 +87,7 @@ public:
 
 	void BeginProfileScope(const std::string &name) override;
 	void EndProfileScope() override;
-	const GPUProfileScopeStats *GetProfileScopeStats(const std::string &name) const override;
+	std::optional<GPUProfileScopeStats> GetProfileScopeStats(const std::string &name) const override;
 	std::vector<GPUProfileScopeStats> GetAllProfileScopeStats() const override;
 	void ResetProfiler() override;
 	void SetSRV(uint32_t shaderRegister, ResourceHandle resource) override;
@@ -261,7 +261,7 @@ public:
 	ResourceHandle CreateReadbackBuffer(const BufferDesc &desc) override;
 	void ReadReadbackBuffer(ResourceHandle handle, void *dst, uint64_t offset, uint64_t sizeInBytes) const override;
 
-	void MarkRootParameterSet(const ReflectedRootSignature &rootSignature, uint32_t rootParameterIndex);
+	void MarkRootParameterSet(const D3D12ReflectedRootSignature &rootSignature, uint32_t rootParameterIndex);
 
 private:
 	DescriptorHandle CreateTextureViewDescriptor(D3D12Resource *resource, const TextureViewDesc &desc);
@@ -322,7 +322,7 @@ private:
 	};
 	struct RootParameterTracker
 	{
-		const ReflectedRootSignature *rootSignature = nullptr;
+		const D3D12ReflectedRootSignature *rootSignature = nullptr;
 		// A root signature costs at most 64 DWORDs and every parameter costs at least one, so a
 		// parameter index never reaches 64 and a 64-bit mask always suffices.
 		uint64_t requiredMask = 0;
@@ -330,7 +330,7 @@ private:
 	};
 
 	// Records which parameters of rootSignature must be set by hand, and clears the "set" state.
-	void BeginRootParameterTracking(RootParameterTracker &tracker, const ReflectedRootSignature &rootSignature);
+	void BeginRootParameterTracking(RootParameterTracker &tracker, const D3D12ReflectedRootSignature &rootSignature);
 	// Reports any parameter of the most recently bound pipeline that was never set.
 	void ValidateRootParameters(const char *callSite);
 
@@ -338,7 +338,7 @@ private:
 	RootParameterTracker computeRootParameters_;
 	RootParameterTracker raytracingRootParameters_;
 	PipelineKind lastBoundPipelineKind_ = PipelineKind::None;
-	std::set<std::pair<const ReflectedRootSignature *, uint32_t>> reportedRootParameters_;
+	std::set<std::pair<const D3D12ReflectedRootSignature *, uint32_t>> reportedRootParameters_;
 
 	struct ScalarCBKey
 	{
@@ -381,7 +381,7 @@ private:
 	};
 	
 	std::unordered_map<AccelerationStructureHandle, AccelerationStructureEntry> accelerationStructures_;
-	std::vector<TLASInstanceDesc> ToNativeTLASInstances(std::span<const TLASInstance> instances) const;
+	std::vector<D3D12TLASInstanceDesc> ToNativeTLASInstances(std::span<const TLASInstance> instances) const;
 	// Records commands on a compute queue command list, submits them and waits for them to finish.
 	void SubmitComputeAndWait(const std::function<void(D3D12CommandList &)> &record);
 	AccelerationStructureHandle nextAccelerationStructureHandle_ = 0;

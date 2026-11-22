@@ -156,7 +156,7 @@ void D3D12RenderContext::EndFrame()
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
 	frameResources.fenceValue++;
 
-	const SubmitSyncInfo syncInfo = { .fence = frameResources.fence.get(),
+	const D3D12SubmitSyncInfo syncInfo = { .fence = frameResources.fence.get(),
 									  .signalValue = frameResources.fenceValue,
 									  .waitValues = nullptr };
 
@@ -335,11 +335,11 @@ static const wchar_t *TargetProfileForStage(PipelineShaderStage stage)
 // root parameter, so point them all at the heap start first. Kernels routinely declare a texture
 // they never bind on a given dispatch; this keeps that parameter defined rather than undefined.
 template<typename SetTableFn>
-static void DefaultInitialiseDescriptorTables(const ReflectedRootSignature &rootSignature,
+static void DefaultInitialiseDescriptorTables(const D3D12ReflectedRootSignature &rootSignature,
 											  GPUDescriptorHandle heapStart,
 											  SetTableFn setTable)
 {
-	for (const ReflectedRootBinding &binding: rootSignature.bindings)
+	for (const D3D12ReflectedRootBinding &binding: rootSignature.bindings)
 	{
 		if (binding.isDescriptorTable)
 		{
@@ -349,7 +349,7 @@ static void DefaultInitialiseDescriptorTables(const ReflectedRootSignature &root
 }
 
 void D3D12RenderContext::BeginRootParameterTracking(RootParameterTracker &tracker,
-													const ReflectedRootSignature &rootSignature)
+													const D3D12ReflectedRootSignature &rootSignature)
 {
 #ifndef NDEBUG
 	tracker.rootSignature = &rootSignature;
@@ -357,7 +357,7 @@ void D3D12RenderContext::BeginRootParameterTracking(RootParameterTracker &tracke
 
 	// Descriptor tables are excluded: DefaultInitialiseDescriptorTables has just defined them all.
 	tracker.requiredMask = 0;
-	for (const ReflectedRootBinding &binding: rootSignature.bindings)
+	for (const D3D12ReflectedRootBinding &binding: rootSignature.bindings)
 	{
 		if (!binding.isDescriptorTable && binding.rootParameterIndex < 64)
 		{
@@ -375,7 +375,7 @@ void D3D12RenderContext::BeginRootParameterTracking(RootParameterTracker &tracke
 #endif
 }
 
-void D3D12RenderContext::MarkRootParameterSet(const ReflectedRootSignature &rootSignature, uint32_t rootParameterIndex)
+void D3D12RenderContext::MarkRootParameterSet(const D3D12ReflectedRootSignature &rootSignature, uint32_t rootParameterIndex)
 {
 #ifndef NDEBUG
 	if (rootParameterIndex >= 64)
@@ -423,7 +423,7 @@ void D3D12RenderContext::ValidateRootParameters(const char *callSite)
 	}
 
 	static const char *const kRangeTypeNames[] = { "t", "u", "b", "s" };
-	for (const ReflectedRootBinding &binding: tracker->rootSignature->bindings)
+	for (const D3D12ReflectedRootBinding &binding: tracker->rootSignature->bindings)
 	{
 		if (binding.isDescriptorTable || binding.rootParameterIndex >= 64 ||
 			(missing & (1ull << binding.rootParameterIndex)) == 0)
@@ -459,7 +459,7 @@ void D3D12RenderContext::ValidateRootParameters(const char *callSite)
 // (graphics/compute/raytracing all share this shape), and routes it to a descriptor-table or
 // root-descriptor bind call. Used by every SetXXX/SetXXXByName overload below.
 template<typename Predicate, typename SetTableFn, typename SetRootFn>
-static void BindResourceByPredicate(const ReflectedRootSignature &rootSignature,
+static void BindResourceByPredicate(const D3D12ReflectedRootSignature &rootSignature,
 									D3D12RenderContext &context,
 									ResourceHandle resource,
 									Predicate predicate,
@@ -468,7 +468,7 @@ static void BindResourceByPredicate(const ReflectedRootSignature &rootSignature,
 									const char *notFoundMessage,
 									bool required = true)
 {
-	for (const ReflectedRootBinding &binding: rootSignature.bindings)
+	for (const D3D12ReflectedRootBinding &binding: rootSignature.bindings)
 	{
 		if (!predicate(binding))
 		{
@@ -524,12 +524,12 @@ void D3D12RenderContext::SetGraphicsPipeline(PipelineHandle pipelineHandle)
 	}
 }
 
-static bool ByRegister(const ReflectedRootBinding &binding, D3D12_DESCRIPTOR_RANGE_TYPE type, uint32_t shaderRegister)
+static bool ByRegister(const D3D12ReflectedRootBinding &binding, D3D12_DESCRIPTOR_RANGE_TYPE type, uint32_t shaderRegister)
 {
 	return binding.type == type && binding.baseShaderRegister == shaderRegister;
 }
 
-static bool ByName(const ReflectedRootBinding &binding, D3D12_DESCRIPTOR_RANGE_TYPE type, const std::string &name)
+static bool ByName(const D3D12ReflectedRootBinding &binding, D3D12_DESCRIPTOR_RANGE_TYPE type, const std::string &name)
 {
 	return binding.type == type && binding.name == name;
 }
@@ -545,7 +545,7 @@ void D3D12RenderContext::SetSRV(uint32_t shaderRegister, ResourceHandle resource
 			currentGraphicsPipeline_->GetReflectedRootSignature(),
 			*this,
 			resource,
-			[shaderRegister](const ReflectedRootBinding &b)
+			[shaderRegister](const D3D12ReflectedRootBinding &b)
 			{ return ByRegister(b, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, shaderRegister); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
 			{ RecordingList(frameResources)->SetGraphicsDescriptorTable(param, handle); },
@@ -565,7 +565,7 @@ void D3D12RenderContext::SetUAV(uint32_t shaderRegister, ResourceHandle resource
 			currentGraphicsPipeline_->GetReflectedRootSignature(),
 			*this,
 			resource,
-			[shaderRegister](const ReflectedRootBinding &b)
+			[shaderRegister](const D3D12ReflectedRootBinding &b)
 			{ return ByRegister(b, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, shaderRegister); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
 			{ RecordingList(frameResources)->SetGraphicsDescriptorTable(param, handle); },
@@ -585,7 +585,7 @@ void D3D12RenderContext::SetConstantBuffer(uint32_t shaderRegister, ResourceHand
 			currentGraphicsPipeline_->GetReflectedRootSignature(),
 			*this,
 			resource,
-			[shaderRegister](const ReflectedRootBinding &b)
+			[shaderRegister](const D3D12ReflectedRootBinding &b)
 			{ return ByRegister(b, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, shaderRegister); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
 			{ RecordingList(frameResources)->SetGraphicsDescriptorTable(param, handle); },
@@ -605,7 +605,7 @@ void D3D12RenderContext::SetSRVByName(const std::string &name, ResourceHandle re
 			currentGraphicsPipeline_->GetReflectedRootSignature(),
 			*this,
 			resource,
-			[&name](const ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, name); },
+			[&name](const D3D12ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, name); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
 			{ RecordingList(frameResources)->SetGraphicsDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
@@ -625,7 +625,7 @@ void D3D12RenderContext::SetUAVByName(const std::string &name, ResourceHandle re
 			currentGraphicsPipeline_->GetReflectedRootSignature(),
 			*this,
 			resource,
-			[&name](const ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, name); },
+			[&name](const D3D12ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, name); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
 			{ RecordingList(frameResources)->SetGraphicsDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
@@ -645,7 +645,7 @@ void D3D12RenderContext::SetConstantBufferByName(const std::string &name, Resour
 			currentGraphicsPipeline_->GetReflectedRootSignature(),
 			*this,
 			resource,
-			[&name](const ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, name); },
+			[&name](const D3D12ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, name); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
 			{ RecordingList(frameResources)->SetGraphicsDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
@@ -665,7 +665,7 @@ void D3D12RenderContext::SetComputeSRV(uint32_t shaderRegister, ResourceHandle r
 			currentComputePipeline_->GetReflectedRootSignature(),
 			*this,
 			resource,
-			[shaderRegister](const ReflectedRootBinding &b)
+			[shaderRegister](const D3D12ReflectedRootBinding &b)
 			{ return ByRegister(b, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, shaderRegister); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
 			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
@@ -685,7 +685,7 @@ void D3D12RenderContext::SetComputeUAV(uint32_t shaderRegister, ResourceHandle r
 			currentComputePipeline_->GetReflectedRootSignature(),
 			*this,
 			resource,
-			[shaderRegister](const ReflectedRootBinding &b)
+			[shaderRegister](const D3D12ReflectedRootBinding &b)
 			{ return ByRegister(b, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, shaderRegister); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
 			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
@@ -705,7 +705,7 @@ void D3D12RenderContext::SetComputeConstantBuffer(uint32_t shaderRegister, Resou
 			currentComputePipeline_->GetReflectedRootSignature(),
 			*this,
 			resource,
-			[shaderRegister](const ReflectedRootBinding &b)
+			[shaderRegister](const D3D12ReflectedRootBinding &b)
 			{ return ByRegister(b, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, shaderRegister); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
 			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
@@ -725,7 +725,7 @@ void D3D12RenderContext::SetComputeSRVByName(const std::string &name, ResourceHa
 			currentComputePipeline_->GetReflectedRootSignature(),
 			*this,
 			resource,
-			[&name](const ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, name); },
+			[&name](const D3D12ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, name); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
 			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
@@ -745,7 +745,7 @@ void D3D12RenderContext::SetComputeUAVByName(const std::string &name, ResourceHa
 			currentComputePipeline_->GetReflectedRootSignature(),
 			*this,
 			resource,
-			[&name](const ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, name); },
+			[&name](const D3D12ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, name); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
 			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
@@ -783,7 +783,7 @@ void D3D12RenderContext::SetComputeConstantBufferByName(const std::string &name,
 			currentComputePipeline_->GetReflectedRootSignature(),
 			*this,
 			resource,
-			[&name](const ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, name); },
+			[&name](const D3D12ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, name); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
 			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
@@ -817,7 +817,7 @@ void D3D12RenderContext::SetComputeScalarByName(const std::string &name, const v
 
 	const auto &scalars = currentComputePipeline_->GetReflectedRootSignature().scalars;
 	auto it =
-			std::find_if(scalars.begin(), scalars.end(), [&name](const ReflectedScalar &s) { return s.name == name; });
+			std::find_if(scalars.begin(), scalars.end(), [&name](const D3D12ReflectedScalar &s) { return s.name == name; });
 	if (it == scalars.end())
 	{
 		throw std::runtime_error("SetComputeScalarByName: no reflected variable found with the given name.");
@@ -855,7 +855,7 @@ void D3D12RenderContext::SetRaytracingSRV(uint32_t shaderRegister, ResourceHandl
 			currentRaytracingPipeline_->GetReflectedRootSignature(),
 			*this,
 			resource,
-			[shaderRegister](const ReflectedRootBinding &b)
+			[shaderRegister](const D3D12ReflectedRootBinding &b)
 			{ return ByRegister(b, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, shaderRegister); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
 			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
@@ -875,7 +875,7 @@ void D3D12RenderContext::SetRaytracingUAV(uint32_t shaderRegister, ResourceHandl
 			currentRaytracingPipeline_->GetReflectedRootSignature(),
 			*this,
 			resource,
-			[shaderRegister](const ReflectedRootBinding &b)
+			[shaderRegister](const D3D12ReflectedRootBinding &b)
 			{ return ByRegister(b, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, shaderRegister); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
 			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
@@ -895,7 +895,7 @@ void D3D12RenderContext::SetRaytracingConstantBuffer(uint32_t shaderRegister, Re
 			currentRaytracingPipeline_->GetReflectedRootSignature(),
 			*this,
 			resource,
-			[shaderRegister](const ReflectedRootBinding &b)
+			[shaderRegister](const D3D12ReflectedRootBinding &b)
 			{ return ByRegister(b, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, shaderRegister); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
 			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
@@ -915,7 +915,7 @@ void D3D12RenderContext::SetRaytracingSRVByName(const std::string &name, Resourc
 			currentRaytracingPipeline_->GetReflectedRootSignature(),
 			*this,
 			resource,
-			[&name](const ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, name); },
+			[&name](const D3D12ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, name); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
 			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
@@ -935,7 +935,7 @@ void D3D12RenderContext::SetRaytracingUAVByName(const std::string &name, Resourc
 			currentRaytracingPipeline_->GetReflectedRootSignature(),
 			*this,
 			resource,
-			[&name](const ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, name); },
+			[&name](const D3D12ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, name); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
 			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
@@ -955,7 +955,7 @@ void D3D12RenderContext::SetRaytracingConstantBufferByName(const std::string &na
 			currentRaytracingPipeline_->GetReflectedRootSignature(),
 			*this,
 			resource,
-			[&name](const ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, name); },
+			[&name](const D3D12ReflectedRootBinding &b) { return ByName(b, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, name); },
 			[&](uint32_t param, GPUDescriptorHandle handle)
 			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); },
 			[&](uint32_t param, D3D12_GPU_VIRTUAL_ADDRESS va)
@@ -975,7 +975,7 @@ void D3D12RenderContext::SetRaytracingScalarByName(const std::string &name, cons
 
 	const auto &scalars = currentRaytracingPipeline_->GetReflectedRootSignature().scalars;
 	auto it =
-			std::find_if(scalars.begin(), scalars.end(), [&name](const ReflectedScalar &s) { return s.name == name; });
+			std::find_if(scalars.begin(), scalars.end(), [&name](const D3D12ReflectedScalar &s) { return s.name == name; });
 	if (it == scalars.end())
 	{
 		throw std::runtime_error("SetRaytracingScalarByName: no reflected variable found with the given name.");
@@ -1033,16 +1033,22 @@ void D3D12RenderContext::EndProfileScope()
 	GetProfiler(recordingQueue_)->EndScope(RecordingList(frameResources));
 }
 
-const GPUProfileScopeStats *D3D12RenderContext::GetProfileScopeStats(const std::string &name) const
+static GPUProfileScopeStats TranslateProfileScopeStats(const D3D12GPUProfileScopeStats &native)
+{
+	return GPUProfileScopeStats{ native.name,	   native.lastMs, native.averageMs,  native.medianMs,
+								 native.minMs, native.maxMs,	native.sampleCount };
+}
+
+std::optional<GPUProfileScopeStats> D3D12RenderContext::GetProfileScopeStats(const std::string &name) const
 {
 	for (const D3D12GPUProfiler *profiler: { gpuProfiler_.get(), computeProfiler_.get() })
 	{
-		if (const GPUProfileScopeStats *stats = profiler ? profiler->FindStats(name) : nullptr)
+		if (const D3D12GPUProfileScopeStats *stats = profiler ? profiler->FindStats(name) : nullptr)
 		{
-			return stats;
+			return TranslateProfileScopeStats(*stats);
 		}
 	}
-	return nullptr;
+	return std::nullopt;
 }
 
 std::vector<GPUProfileScopeStats> D3D12RenderContext::GetAllProfileScopeStats() const
@@ -1052,8 +1058,10 @@ std::vector<GPUProfileScopeStats> D3D12RenderContext::GetAllProfileScopeStats() 
 	{
 		if (profiler)
 		{
-			const std::vector<GPUProfileScopeStats> queueStats = profiler->GetAllStats();
-			stats.insert(stats.end(), queueStats.begin(), queueStats.end());
+			for (const D3D12GPUProfileScopeStats &queueStats: profiler->GetAllStats())
+			{
+				stats.push_back(TranslateProfileScopeStats(queueStats));
+			}
 		}
 	}
 	return stats;
@@ -1251,6 +1259,144 @@ void D3D12RenderContext::DispatchMesh(uint32_t threadGroupCountX,
 	RecordingList(frameResources)->DispatchMesh(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 }
 
+// The API agnostic enums list their values in D3D12's order, starting from D3D12's first value.
+static D3D12_COMPARISON_FUNC TranslateCompareFunc(CompareFunc func)
+{
+	return static_cast<D3D12_COMPARISON_FUNC>(static_cast<int>(func) + D3D12_COMPARISON_FUNC_NEVER);
+}
+
+static D3D12_STENCIL_OP TranslateStencilOp(StencilOp op)
+{
+	return static_cast<D3D12_STENCIL_OP>(static_cast<int>(op) + D3D12_STENCIL_OP_KEEP);
+}
+
+static D3D12_BLEND_OP TranslateBlendOp(BlendOp op)
+{
+	return static_cast<D3D12_BLEND_OP>(static_cast<int>(op) + D3D12_BLEND_OP_ADD);
+}
+
+static D3D12_BLEND TranslateBlendFactor(BlendFactor factor)
+{
+	switch (factor)
+	{
+		case BlendFactor::Zero: return D3D12_BLEND_ZERO;
+		case BlendFactor::One: return D3D12_BLEND_ONE;
+		case BlendFactor::SrcColour: return D3D12_BLEND_SRC_COLOR;
+		case BlendFactor::InvSrcColour: return D3D12_BLEND_INV_SRC_COLOR;
+		case BlendFactor::SrcAlpha: return D3D12_BLEND_SRC_ALPHA;
+		case BlendFactor::InvSrcAlpha: return D3D12_BLEND_INV_SRC_ALPHA;
+		case BlendFactor::DestAlpha: return D3D12_BLEND_DEST_ALPHA;
+		case BlendFactor::InvDestAlpha: return D3D12_BLEND_INV_DEST_ALPHA;
+		case BlendFactor::DestColour: return D3D12_BLEND_DEST_COLOR;
+		case BlendFactor::InvDestColour: return D3D12_BLEND_INV_DEST_COLOR;
+		case BlendFactor::SrcAlphaSaturate: return D3D12_BLEND_SRC_ALPHA_SAT;
+		case BlendFactor::ConstantFactor: return D3D12_BLEND_BLEND_FACTOR;
+		case BlendFactor::InvConstantFactor: return D3D12_BLEND_INV_BLEND_FACTOR;
+	}
+	return D3D12_BLEND_ONE;
+}
+
+static D3D12_RENDER_TARGET_BLEND_DESC TranslateRenderTargetBlend(const RenderTargetBlendDesc &blend)
+{
+	D3D12_RENDER_TARGET_BLEND_DESC native = {};
+	native.BlendEnable = blend.blendEnable;
+	native.LogicOpEnable = FALSE;
+	native.SrcBlend = TranslateBlendFactor(blend.srcBlend);
+	native.DestBlend = TranslateBlendFactor(blend.destBlend);
+	native.BlendOp = TranslateBlendOp(blend.blendOp);
+	native.SrcBlendAlpha = TranslateBlendFactor(blend.srcBlendAlpha);
+	native.DestBlendAlpha = TranslateBlendFactor(blend.destBlendAlpha);
+	native.BlendOpAlpha = TranslateBlendOp(blend.blendOpAlpha);
+	native.LogicOp = D3D12_LOGIC_OP_NOOP;
+	native.RenderTargetWriteMask = static_cast<UINT8>(blend.writeMask); // same bits as D3D12_COLOR_WRITE_ENABLE
+	return native;
+}
+
+static D3D12StencilOpDesc TranslateStencilFace(const StencilOpDesc &face)
+{
+	D3D12StencilOpDesc native;
+	native.stencilFailOp = TranslateStencilOp(face.failOp);
+	native.stencilDepthFailOp = TranslateStencilOp(face.depthFailOp);
+	native.stencilPassOp = TranslateStencilOp(face.passOp);
+	native.stencilFunc = TranslateCompareFunc(face.func);
+	return native;
+}
+
+static D3D12PrimitiveTopology TranslateTopologyType(PrimitiveTopology topology)
+{
+	switch (topology)
+	{
+		case PrimitiveTopology::PointList: return D3D12PrimitiveTopology::POINT_LIST;
+		case PrimitiveTopology::LineList: return D3D12PrimitiveTopology::LINE_LIST;
+		case PrimitiveTopology::LineStrip: return D3D12PrimitiveTopology::LINE_STRIP;
+		case PrimitiveTopology::TriangleList: return D3D12PrimitiveTopology::TRIANGLE_LIST;
+		case PrimitiveTopology::TriangleStrip: return D3D12PrimitiveTopology::TRIANGLE_STRIP;
+	}
+	return D3D12PrimitiveTopology::TRIANGLE_LIST;
+}
+
+static D3D12GraphicsPipelineCreateInfo TranslateGraphicsPipelineInfo(const GraphicsPipelineCreateInfo &info)
+{
+	D3D12GraphicsPipelineCreateInfo native;
+	native.pipelineType = info.pipelineType == GraphicsPipelineType::Mesh ? D3D12PipelineType::GRAPHICS_MESH
+																		  : D3D12PipelineType::GRAPHICS_VERTEX;
+
+	const RasterizerStateDesc &raster = info.rasterizerState;
+	native.rasterizerState.fillMode = raster.fillMode == FillMode::Wireframe ? D3D12_FILL_MODE_WIREFRAME
+																			 : D3D12_FILL_MODE_SOLID;
+	native.rasterizerState.cullMode = raster.cullMode == CullMode::None	  ? D3D12_CULL_MODE_NONE
+									  : raster.cullMode == CullMode::Front ? D3D12_CULL_MODE_FRONT
+																		   : D3D12_CULL_MODE_BACK;
+	native.rasterizerState.frontCounterClockwise = raster.frontCounterClockwise;
+	native.rasterizerState.depthBias = raster.depthBias;
+	native.rasterizerState.depthBiasClamp = raster.depthBiasClamp;
+	native.rasterizerState.slopeScaledDepthBias = raster.slopeScaledDepthBias;
+	native.rasterizerState.depthClipEnable = raster.depthClipEnable;
+	native.rasterizerState.multisampleEnable = raster.multisampleEnable;
+	native.rasterizerState.antialiasedLineEnable = raster.antialiasedLineEnable;
+
+	const DepthStencilStateDesc &depth = info.depthStencilState;
+	native.depthStencilState.depthEnable = depth.depthEnable;
+	native.depthStencilState.depthWriteMask = depth.depthWrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+	native.depthStencilState.depthFunc = TranslateCompareFunc(depth.depthFunc);
+	native.depthStencilState.stencilEnable = depth.stencilEnable;
+	native.depthStencilState.stencilReadMask = depth.stencilReadMask;
+	native.depthStencilState.stencilWriteMask = depth.stencilWriteMask;
+	native.depthStencilState.frontFace = TranslateStencilFace(depth.frontFace);
+	native.depthStencilState.backFace = TranslateStencilFace(depth.backFace);
+
+	// A non-empty per target list turns on independent blending in the wrapper.
+	native.blendState.alphaToCoverageEnable = info.blendState.alphaToCoverageEnable;
+	native.blendState.renderTargetBlend = TranslateRenderTargetBlend(info.blendState.renderTarget);
+	for (const RenderTargetBlendDesc &blend: info.blendState.perTarget)
+	{
+		native.blendState.rtBlends.push_back(TranslateRenderTargetBlend(blend));
+	}
+
+	for (const InputElement &element: info.inputElements)
+	{
+		native.inputElements.push_back({ element.semanticName,
+										 element.semanticIndex,
+										 static_cast<DXGI_FORMAT>(element.format),
+										 element.inputSlot,
+										 element.alignedByteOffset,
+										 element.classification == InputClassification::PerInstance
+												 ? D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA
+												 : D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+										 element.instanceDataStepRate });
+	}
+
+	for (Format format: info.renderTargetFormats)
+	{
+		native.rtvFormats.push_back(static_cast<DXGI_FORMAT>(format));
+	}
+	native.dsvFormat = static_cast<DXGI_FORMAT>(info.depthStencilFormat);
+	native.primitiveTopology = TranslateTopologyType(info.topology);
+	native.sampleCount = info.sampleCount;
+	native.sampleQuality = info.sampleQuality;
+	return native;
+}
+
 PipelineHandle D3D12RenderContext::CreateGraphicsPipeline(const std::string &shaderPath,
 														  std::span<PipelineEntryPoint> entryPoints,
 														  const GraphicsPipelineCreateInfo &pipelineInfo)
@@ -1273,7 +1419,7 @@ PipelineHandle D3D12RenderContext::CreateGraphicsPipeline(const std::string &sha
 
 	auto pipeline = device_->CreateGraphicsPipeline();
 	pipeline->BuildRootSignatureFromShader(compileResult);
-	pipeline->BuildGraphicsPipeline(pipelineInfo, compileResult);
+	pipeline->BuildGraphicsPipeline(TranslateGraphicsPipelineInfo(pipelineInfo), compileResult);
 
 	const PipelineHandle handle = nextPipelineHandle_++;
 	graphicsPipelines_[handle] = std::move(pipeline);
@@ -1434,7 +1580,7 @@ PipelineHandle D3D12RenderContext::CreateRaytracingPipeline(const std::string &s
 	auto pipeline = device_->CreateRaytracingPipeline();
 	pipeline->BuildRootSignatureFromShader(compileResult);
 
-	RaytracingPipelineCreateInfo info;
+	D3D12RaytracingPipelineCreateInfo info;
 	info.exports.reserve(pipelineDesc.exports.size());
 	for (const auto &exportName: pipelineDesc.exports)
 	{
@@ -1444,7 +1590,7 @@ PipelineHandle D3D12RenderContext::CreateRaytracingPipeline(const std::string &s
 	info.hitGroups.reserve(pipelineDesc.hitGroups.size());
 	for (const auto &hitGroup: pipelineDesc.hitGroups)
 	{
-		RaytracingHitGroupDesc nativeHitGroup;
+		D3D12RaytracingHitGroupDesc nativeHitGroup;
 		nativeHitGroup.hitGroupExport = std::wstring(hitGroup.hitGroupExport.begin(), hitGroup.hitGroupExport.end());
 		nativeHitGroup.closestHitExport =
 				std::wstring(hitGroup.closestHitExport.begin(), hitGroup.closestHitExport.end());
@@ -1524,7 +1670,7 @@ void D3D12RenderContext::AddRayGenShaderRecord(ShaderTableHandle table, const st
 	{
 		throw std::runtime_error("Invalid shader table handle.");
 	}
-	it->second->AddRayGenRecord(ShaderTableRecord{ std::wstring(exportName.begin(), exportName.end()), {} });
+	it->second->AddRayGenRecord(D3D12ShaderTableRecord{ std::wstring(exportName.begin(), exportName.end()), {} });
 }
 
 void D3D12RenderContext::AddMissShaderRecord(ShaderTableHandle table, const std::string &exportName)
@@ -1534,7 +1680,7 @@ void D3D12RenderContext::AddMissShaderRecord(ShaderTableHandle table, const std:
 	{
 		throw std::runtime_error("Invalid shader table handle.");
 	}
-	it->second->AddMissRecord(ShaderTableRecord{ std::wstring(exportName.begin(), exportName.end()), {} });
+	it->second->AddMissRecord(D3D12ShaderTableRecord{ std::wstring(exportName.begin(), exportName.end()), {} });
 }
 
 void D3D12RenderContext::AddHitGroupShaderRecord(ShaderTableHandle table, const std::string &exportName)
@@ -1544,7 +1690,7 @@ void D3D12RenderContext::AddHitGroupShaderRecord(ShaderTableHandle table, const 
 	{
 		throw std::runtime_error("Invalid shader table handle.");
 	}
-	it->second->AddHitGroupRecord(ShaderTableRecord{ std::wstring(exportName.begin(), exportName.end()), {} });
+	it->second->AddHitGroupRecord(D3D12ShaderTableRecord{ std::wstring(exportName.begin(), exportName.end()), {} });
 }
 
 void D3D12RenderContext::BuildShaderTable(ShaderTableHandle table)
@@ -1590,7 +1736,7 @@ void D3D12RenderContext::SubmitComputeAndWait(const std::function<void(D3D12Comm
 	record(*cmdList);
 	cmdList->EndCommandList();
 	D3D12CommandList *cmds[] = { cmdList.get() };
-	const SubmitSyncInfo syncInfo = { .fence = fence.get(), .signalValue = 1 };
+	const D3D12SubmitSyncInfo syncInfo = { .fence = fence.get(), .signalValue = 1 };
 	computeQueue_->ExecuteCommandLists(cmds, 1, syncInfo);
 	fence->Wait(1);
 }
@@ -1675,7 +1821,7 @@ AccelerationStructureHandle D3D12RenderContext::CreateBLAS(std::span<const BLASG
 	{
 		throw std::runtime_error("CreateBLAS: no geometries.");
 	}
-	std::vector<BLASGeometryDesc> nativeGeometries;
+	std::vector<D3D12BLASGeometryDesc> nativeGeometries;
 	nativeGeometries.reserve(geometries.size());
 	for (const BLASGeometry &geometry: geometries)
 	{
@@ -1686,7 +1832,7 @@ AccelerationStructureHandle D3D12RenderContext::CreateBLAS(std::span<const BLASG
 			throw std::runtime_error("CreateBLAS: invalid vertex or index buffer handle.");
 		}
 
-		BLASGeometryDesc nativeGeometry;
+		D3D12BLASGeometryDesc nativeGeometry;
 		nativeGeometry.vertexBufferVA =
 				vertexIt->second.resourcePtr->GetResource()->GetGPUVirtualAddress() + geometry.vertexBufferOffset;
 		nativeGeometry.vertexCount = geometry.vertexCount;
@@ -1731,9 +1877,9 @@ AccelerationStructureHandle D3D12RenderContext::CreateBLAS(std::span<const BLASG
 	return handle;
 }
 
-std::vector<TLASInstanceDesc> D3D12RenderContext::ToNativeTLASInstances(std::span<const TLASInstance> instances) const
+std::vector<D3D12TLASInstanceDesc> D3D12RenderContext::ToNativeTLASInstances(std::span<const TLASInstance> instances) const
 {
-	std::vector<TLASInstanceDesc> nativeInstances;
+	std::vector<D3D12TLASInstanceDesc> nativeInstances;
 	nativeInstances.reserve(instances.size());
 
 	for (const TLASInstance &instance: instances)
@@ -1744,7 +1890,7 @@ std::vector<TLASInstanceDesc> D3D12RenderContext::ToNativeTLASInstances(std::spa
 			throw std::runtime_error("TLAS instance list: invalid BLAS handle.");
 		}
 
-		TLASInstanceDesc nativeInstance;
+		D3D12TLASInstanceDesc nativeInstance;
 		nativeInstance.blasAddress = blasIt->second.blas->GetGPUVirtualAddress();
 		std::memcpy(nativeInstance.transform, instance.transform, sizeof(nativeInstance.transform));
 		nativeInstance.instanceID = instance.instanceID;
@@ -2819,7 +2965,7 @@ void D3D12RenderContext::EndUpload(UploadBatchHandle batch)
 	if (entry.hasCopyWork)
 	{
 		D3D12CommandList *cmds[] = { entry.cmdList.get() };
-		const SubmitSyncInfo syncInfo = { .fence = entry.fence.get(), .signalValue = 1 };
+		const D3D12SubmitSyncInfo syncInfo = { .fence = entry.fence.get(), .signalValue = 1 };
 		copyQueue_->ExecuteCommandLists(cmds, 1, syncInfo);
 		entry.fence->Wait(1);
 	}
