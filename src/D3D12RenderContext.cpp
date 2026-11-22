@@ -126,6 +126,7 @@ void D3D12RenderContext::CreatePerFrameResources()
 	}
 
 	gpuProfiler_ = std::make_unique<D3D12GPUProfiler>(device_.get(), graphicsQueue_.get(), framesInFlight_);
+	computeProfiler_ = std::make_unique<D3D12GPUProfiler>(device_.get(), GetQueue(QueueType::Compute), framesInFlight_);
 }
 
 void D3D12RenderContext::BeginFrame()
@@ -145,8 +146,9 @@ void D3D12RenderContext::BeginFrame()
 	// The fence wait above means this slot's shader visible heaps are no longer in use by the GPU.
 	resourceDescriptorHeap_->BeginFrame(currentFrameIndex_);
 
-	// This slot's fence has passed, so the timestamps it resolved last time round are readable.
+	// This slot's fences have passed, so the timestamps it resolved last time round are readable.
 	gpuProfiler_->BeginFrame(currentFrameIndex_);
+	computeProfiler_->BeginFrame(currentFrameIndex_);
 }
 
 void D3D12RenderContext::EndFrame()
@@ -164,6 +166,7 @@ void D3D12RenderContext::EndFrame()
 
 	D3D12CommandList *commandLists[] = { frameResources.graphicsCommandList.get() };
 	graphicsQueue_->ExecuteCommandLists(commandLists, 1, syncInfo);
+	computeProfiler_->EndFrame(nullptr); // each compute submit resolved its own timestamps
 
 	// Also advance the graphics queue's own timeline so GetLastSyncPoint(Graphics) covers this submit.
 	const uint32_t graphics = static_cast<uint32_t>(QueueType::Graphics);
@@ -241,6 +244,7 @@ QueueSyncPoint D3D12RenderContext::SubmitQueue(QueueType queue)
 	}
 
 	D3D12CommandList *list = GetQueueCommandList(frameResources, queue);
+	GetProfiler(queue)->Resolve(list);
 	list->EndCommandList();
 	frameResources.listOpen[q] = false;
 
@@ -277,6 +281,11 @@ QueueSyncPoint D3D12RenderContext::GetLastSyncPoint(QueueType queue) const
 void D3D12RenderContext::WaitForSyncPoint(const QueueSyncPoint &point)
 {
 	queueFences_[static_cast<uint32_t>(point.queue)]->Wait(point.value);
+}
+
+bool D3D12RenderContext::IsSyncPointComplete(const QueueSyncPoint &point) const
+{
+	return queueFences_[static_cast<uint32_t>(point.queue)]->GetCompletedValue() >= point.value;
 }
 
 void D3D12RenderContext::Present()
@@ -1007,33 +1016,57 @@ void D3D12RenderContext::EndEvent()
 	RecordingList(frameResources)->EndEvent();
 }
 
+D3D12GPUProfiler *D3D12RenderContext::GetProfiler(QueueType queue) const
+{
+	return queue == QueueType::Compute ? computeProfiler_.get() : gpuProfiler_.get();
+}
+
 void D3D12RenderContext::BeginProfileScope(const std::string &name)
 {
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
-	gpuProfiler_->BeginScope(frameResources.graphicsCommandList.get(), name);
+	GetProfiler(recordingQueue_)->BeginScope(RecordingList(frameResources), name);
 }
 
 void D3D12RenderContext::EndProfileScope()
 {
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
-	gpuProfiler_->EndScope(frameResources.graphicsCommandList.get());
+	GetProfiler(recordingQueue_)->EndScope(RecordingList(frameResources));
 }
 
 const GPUProfileScopeStats *D3D12RenderContext::GetProfileScopeStats(const std::string &name) const
 {
-	return gpuProfiler_ ? gpuProfiler_->FindStats(name) : nullptr;
+	for (const D3D12GPUProfiler *profiler: { gpuProfiler_.get(), computeProfiler_.get() })
+	{
+		if (const GPUProfileScopeStats *stats = profiler ? profiler->FindStats(name) : nullptr)
+		{
+			return stats;
+		}
+	}
+	return nullptr;
 }
 
 std::vector<GPUProfileScopeStats> D3D12RenderContext::GetAllProfileScopeStats() const
 {
-	return gpuProfiler_ ? gpuProfiler_->GetAllStats() : std::vector<GPUProfileScopeStats>{};
+	std::vector<GPUProfileScopeStats> stats;
+	for (const D3D12GPUProfiler *profiler: { gpuProfiler_.get(), computeProfiler_.get() })
+	{
+		if (profiler)
+		{
+			const std::vector<GPUProfileScopeStats> queueStats = profiler->GetAllStats();
+			stats.insert(stats.end(), queueStats.begin(), queueStats.end());
+		}
+	}
+	return stats;
 }
 
 void D3D12RenderContext::ResetProfiler()
 {
-	if (gpuProfiler_)
+	for (D3D12GPUProfiler *profiler: { gpuProfiler_.get(), computeProfiler_.get() })
 	{
-		gpuProfiler_->Reset();
+		if (profiler)
+		{
+			profiler->Reset();
+		}
 	}
 }
 
@@ -1068,7 +1101,27 @@ void D3D12RenderContext::ClearRenderTarget(Resource renderTarget, float clearCol
 	assert(renderTarget.kind == ResourceKind::Texture);
 	D3D12Resource *rtvResource = static_cast<D3D12Resource *>(renderTarget.ptr);
 
-	RecordingList(frameResources)->ClearRenderTarget(rtvResource, clearColour, 0, nullptr, renderTarget.mip);
+	D3D12CommandList *list = RecordingList(frameResources);
+	list->ClearRenderTarget(rtvResource, clearColour, 0, nullptr, renderTarget.mip);
+
+	// D3D12 orders a clear before later draws to the same target, but the RTX 5080 driver can let a draw's
+	// writes land first in some tiles of the second MRT target; this barrier orders them explicitly.
+	const D3D12_RESOURCE_DESC native = rtvResource->GetResource()->GetDesc();
+	D3D12_TEXTURE_BARRIER barrier = {};
+	barrier.SyncBefore = D3D12_BARRIER_SYNC_RENDER_TARGET;
+	barrier.SyncAfter = D3D12_BARRIER_SYNC_RENDER_TARGET;
+	barrier.AccessBefore = D3D12_BARRIER_ACCESS_RENDER_TARGET;
+	barrier.AccessAfter = D3D12_BARRIER_ACCESS_RENDER_TARGET;
+	barrier.LayoutBefore = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+	barrier.LayoutAfter = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+	barrier.pResource = rtvResource->GetResource();
+	barrier.Subresources = CD3DX12_BARRIER_SUBRESOURCE_RANGE(
+			renderTarget.mip, 1, 0, native.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : native.DepthOrArraySize, 0, 1);
+	D3D12_BARRIER_GROUP group = {};
+	group.Type = D3D12_BARRIER_TYPE_TEXTURE;
+	group.NumBarriers = 1;
+	group.pTextureBarriers = &barrier;
+	list->SetBarriers(1, &group);
 }
 
 void D3D12RenderContext::ClearDepthStencil(Resource depthStencil, float depth, uint8_t stencil)
@@ -1892,6 +1945,51 @@ ResourceHandle D3D12RenderContext::GetAccelerationStructureSRV(AccelerationStruc
 	return resourceHandle;
 }
 
+TLASBuildSizes D3D12RenderContext::GetTLASBuildSizes(AccelerationStructureHandle handle) const
+{
+	auto it = accelerationStructures_.find(handle);
+	if (it == accelerationStructures_.end() || it->second.kind != AccelerationStructureKind::TLAS)
+	{
+		throw std::runtime_error("GetTLASBuildSizes: handle does not refer to a TLAS.");
+	}
+	return { it->second.tlas->GetResultSize(), it->second.tlas->GetScratchSize() };
+}
+
+void D3D12RenderContext::BuildTLASInto(AccelerationStructureHandle handle,
+									   ResourceHandle destination,
+									   ResourceHandle scratch,
+									   std::span<const TLASInstance> instances)
+{
+	auto it = accelerationStructures_.find(handle);
+	if (it == accelerationStructures_.end() || it->second.kind != AccelerationStructureKind::TLAS)
+	{
+		throw std::runtime_error("BuildTLASInto: handle does not refer to a TLAS.");
+	}
+	auto destinationIt = resources_.find(destination);
+	auto scratchIt = resources_.find(scratch);
+	if (destinationIt == resources_.end() || scratchIt == resources_.end() || !destinationIt->second.isBuffer ||
+		!scratchIt->second.isBuffer)
+	{
+		throw std::runtime_error("BuildTLASInto: the destination and scratch must be buffers.");
+	}
+
+	D3D12TopLevelAS &tlas = *it->second.tlas;
+	ID3D12Resource *destinationResource = destinationIt->second.resourcePtr->GetResource();
+	ID3D12Resource *scratchResource = scratchIt->second.resourcePtr->GetResource();
+	if (destinationResource->GetDesc().Width < tlas.GetResultSize() ||
+		scratchResource->GetDesc().Width < tlas.GetScratchSize())
+	{
+		throw std::runtime_error("BuildTLASInto: a buffer is smaller than GetTLASBuildSizes asks for.");
+	}
+	if (!instances.empty())
+	{
+		tlas.SetInstances(ToNativeTLASInstances(instances), currentFrameIndex_, framesInFlight_);
+	}
+	tlas.Build(RecordingList(perFrameResources_[currentFrameIndex_]),
+			   destinationResource->GetGPUVirtualAddress(),
+			   scratchResource->GetGPUVirtualAddress());
+}
+
 ResourceHandle D3D12RenderContext::GetAccelerationStructureResource(AccelerationStructureHandle handle)
 {
 	auto it = accelerationStructures_.find(handle);
@@ -2054,6 +2152,11 @@ static D3D12_RESOURCE_DIMENSION TranslateDimension(TextureDimension dimension)
 	}
 }
 
+static bool HoldsAccelerationStructure(const BufferDesc &desc)
+{
+	return (static_cast<uint32_t>(desc.usageFlags) & static_cast<uint32_t>(ResourceUsageFlags::AccelerationStructure)) != 0;
+}
+
 static D3D12_RESOURCE_FLAGS TranslateUsageFlags(ResourceUsageFlags usageFlags)
 {
 	D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE;
@@ -2065,6 +2168,8 @@ static D3D12_RESOURCE_FLAGS TranslateUsageFlags(ResourceUsageFlags usageFlags)
 		flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
 	if (bits & static_cast<uint32_t>(ResourceUsageFlags::UnorderedAccess))
 		flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	if (bits & static_cast<uint32_t>(ResourceUsageFlags::AccelerationStructure))
+		flags |= D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
 	return flags;
 }
@@ -2218,8 +2323,19 @@ DescriptorHandle D3D12RenderContext::CreateTextureViewDescriptor(D3D12Resource *
 DescriptorHandle D3D12RenderContext::CreateBufferViewDescriptor(D3D12Resource *resource,
 																ResourceViewType viewType,
 																uint64_t sizeInBytes,
-																uint32_t structureByteStride)
+																uint32_t structureByteStride,
+																bool accelerationStructure)
 {
+	if (accelerationStructure)
+	{
+		// Only builds write an acceleration structure, so its one view is the SRV that traces it.
+		if (viewType != ResourceViewType::ShaderResource)
+		{
+			throw std::runtime_error("An acceleration structure buffer only has a shader resource view.");
+		}
+		return resourceDescriptorHeap_->CreateAccelerationStructureSRV(resource->GetResource()->GetGPUVirtualAddress());
+	}
+
 	switch (viewType)
 	{
 		case ResourceViewType::ShaderResource:
@@ -2365,7 +2481,8 @@ ResourceHandle D3D12RenderContext::CreateBufferResourceAndView(const BufferDesc 
 		buffer->SetName(desc.debugName);
 	}
 
-	const DescriptorHandle descriptorIndex = CreateBufferViewDescriptor(buffer.get(), viewType, desc.sizeInBytes, desc.structureByteStride);
+	const DescriptorHandle descriptorIndex = CreateBufferViewDescriptor(
+			buffer.get(), viewType, desc.sizeInBytes, desc.structureByteStride, HoldsAccelerationStructure(desc));
 
 	const ResourceHandle handle = nextResourceHandle_++;
 	ResourceEntry &entry = resources_[handle];
@@ -3287,8 +3404,8 @@ ResourceHandle D3D12RenderContext::CreatePlacedBuffer(MemoryHeapHandle heap,
 
 	auto buffer = std::make_unique<D3D12Buffer>(resource);
 	buffer->SetName(desc.debugName);
-	const DescriptorHandle descriptorIndex =
-			CreateBufferViewDescriptor(buffer.get(), viewType, desc.sizeInBytes, desc.structureByteStride);
+	const DescriptorHandle descriptorIndex = CreateBufferViewDescriptor(
+			buffer.get(), viewType, desc.sizeInBytes, desc.structureByteStride, HoldsAccelerationStructure(desc));
 	return RegisterResource(std::move(buffer), true, descriptorIndex);
 }
 

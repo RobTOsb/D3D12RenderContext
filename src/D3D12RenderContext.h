@@ -146,6 +146,11 @@ public:
 	void UpdateTLAS(AccelerationStructureHandle handle, std::span<const TLASInstance> instances) override;
 	void BuildCompactedBLASes(std::span<const AccelerationStructureHandle> handles) override;
 	ResourceHandle GetAccelerationStructureSRV(AccelerationStructureHandle handle) override;
+	TLASBuildSizes GetTLASBuildSizes(AccelerationStructureHandle handle) const override;
+	void BuildTLASInto(AccelerationStructureHandle handle,
+					   ResourceHandle destination,
+					   ResourceHandle scratch,
+					   std::span<const TLASInstance> instances) override;
 	ResourceHandle GetAccelerationStructureResource(AccelerationStructureHandle handle) override;
 	void DestroyAccelerationStructure(AccelerationStructureHandle handle) override;
 	void UAVBarrierForAccelerationStructures() override;
@@ -235,6 +240,7 @@ public:
 	void QueueWait(QueueType queue, const QueueSyncPoint &point) override;
 	QueueSyncPoint GetLastSyncPoint(QueueType queue) const override;
 	void WaitForSyncPoint(const QueueSyncPoint &point) override;
+	bool IsSyncPointComplete(const QueueSyncPoint &point) const override;
 
 	void RecordBarriers(std::span<const ResourceTransitionDesc> barriers) override;
 	ResourceState GetResourceState(ResourceHandle handle) const override;
@@ -262,7 +268,8 @@ private:
 	DescriptorHandle CreateBufferViewDescriptor(D3D12Resource *resource,
 											ResourceViewType viewType,
 											uint64_t sizeInBytes,
-											uint32_t structureByteStride);
+											uint32_t structureByteStride,
+											bool accelerationStructure = false);
 
 	// Registers non-owning ResourceEntry per swapchain back buffer.
 	void RegisterSwapchainBackBuffers();
@@ -282,6 +289,8 @@ private:
 	std::unique_ptr<D3D12DescriptorHeap> resourceDescriptorHeap_;
 	std::unique_ptr<D3D12ImguiRenderer> imguiRenderer_;
 	std::unique_ptr<D3D12GPUProfiler> gpuProfiler_; // created with the per-frame resources
+	std::unique_ptr<D3D12GPUProfiler> computeProfiler_; // the compute queue's timestamps, resolved at each submit
+	D3D12GPUProfiler *GetProfiler(QueueType queue) const;
 	std::unique_ptr<D3D12DescriptorHeap> cpuOnlyDescriptorHeap_;
 	std::unique_ptr<SlangShaderCompiler> shaderCompiler_;
 

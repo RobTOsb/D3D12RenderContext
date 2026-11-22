@@ -225,6 +225,8 @@ enum class ResourceUsageFlags : uint32_t
 	RenderTarget = 1 << 0,
 	DepthStencil = 1 << 1,
 	UnorderedAccess = 1 << 2,
+	// A buffer that holds an acceleration structure. Its shader resource view is an acceleration structure view.
+	AccelerationStructure = 1 << 3,
 };
 
 inline ResourceUsageFlags operator|(ResourceUsageFlags a, ResourceUsageFlags b)
@@ -450,6 +452,12 @@ enum TLASInstanceFlags : uint32_t
 	TLASInstanceFlagForceOpacityMicromap2State = 0x10,
 };
 
+struct TLASBuildSizes
+{
+	uint64_t resultBytes = 0;
+	uint64_t scratchBytes = 0;
+};
+
 struct TLASInstance
 {
 	AccelerationStructureHandle blas = InvalidAccelerationStructureHandle;
@@ -507,8 +515,9 @@ public:
 	virtual void BeginEvent(const std::string &label) = 0;
 	virtual void EndEvent() = 0;
 
-	// GPU timestamp profiling on the graphics command list. Results arrive framesInFlight frames later, without
-	// stalling, and each scope keeps a rolling window of samples. Scopes may nest; always pair Begin with End.
+	// GPU timestamp profiling on the recording queue's command list. Results arrive framesInFlight frames later,
+	// without stalling, and each scope keeps a rolling window of samples. Scopes may nest within a queue; always pair
+	// Begin with End on the same queue. Scope names are shared by both queues, so keep them distinct.
 	virtual void BeginProfileScope(const std::string &name) = 0;
 	virtual void EndProfileScope() = 0;
 	// Null until the scope has at least one sample.
@@ -585,6 +594,15 @@ public:
 	virtual void UpdateTLAS(AccelerationStructureHandle handle, std::span<const TLASInstance> instances) = 0;
 	virtual void BuildCompactedBLASes(std::span<const AccelerationStructureHandle> handles) = 0;
 	virtual ResourceHandle GetAccelerationStructureSRV(AccelerationStructureHandle handle) = 0;
+	// The buffer sizes a build of this TLAS needs, for BuildTLASInto.
+	virtual TLASBuildSizes GetTLASBuildSizes(AccelerationStructureHandle handle) const = 0;
+	// Builds the TLAS into buffers made elsewhere, such as render graph transients, on the recording list, from
+	// new instances (as many as at creation) or else the last ones. The destination needs
+	// ResourceUsageFlags::AccelerationStructure, the scratch UnorderedAccess.
+	virtual void BuildTLASInto(AccelerationStructureHandle handle,
+							   ResourceHandle destination,
+							   ResourceHandle scratch,
+							   std::span<const TLASInstance> instances = {}) = 0;
 	// A BLAS or TLAS buffer as a resource handle, for barriers such as a render graph import. A TLAS gives its SRV
 	// handle; a BLAS's follows it to its compacted buffer, so ask again after BuildCompactedBLASes.
 	virtual ResourceHandle GetAccelerationStructureResource(AccelerationStructureHandle handle) = 0;
@@ -704,6 +722,8 @@ public:
 	virtual QueueSyncPoint GetLastSyncPoint(QueueType queue) const = 0;
 	// CPU-side wait.
 	virtual void WaitForSyncPoint(const QueueSyncPoint &point) = 0;
+	// Non-blocking: whether the GPU has reached point.
+	virtual bool IsSyncPointComplete(const QueueSyncPoint &point) const = 0;
 
 	// Explicit barriers in one call from the given before-states; tracking takes the after-states.
 	// InvalidResourceHandle makes a global barrier, and barriers cover whole resources.
