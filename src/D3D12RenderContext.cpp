@@ -49,10 +49,18 @@ namespace
 	};
 } // namespace
 
-D3D12RenderContext::D3D12RenderContext(
-		Window *window, uint framesInFlight, uint swapchainImageCount, bool useSoftwareAdapter, bool useHDR)
+D3D12RenderContext::D3D12RenderContext(Window *window,
+									   uint framesInFlight,
+									   uint swapchainImageCount,
+									   bool useSoftwareAdapter,
+									   bool useHDR,
+									   const DeviceCreatedCallback &onDeviceCreated)
 {
 	device_ = std::make_unique<D3D12Device>(useSoftwareAdapter);
+	if (onDeviceCreated)
+	{
+		onDeviceCreated(device_->GetNativeDevice().Get());
+	}
 	graphicsQueue_ = std::make_unique<D3D12CommandQueue>(device_->GetNativeDevice(), D3D12QueueType::Graphics);
 	copyQueue_ = std::make_unique<D3D12CommandQueue>(device_->GetNativeDevice(), D3D12QueueType::Copy);
 	computeQueue_ = std::make_unique<D3D12CommandQueue>(device_->GetNativeDevice(), D3D12QueueType::Compute);

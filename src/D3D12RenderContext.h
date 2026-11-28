@@ -14,11 +14,14 @@ class D3D12ImguiRenderer;
 class D3D12RenderContext final : public RenderContext
 {
 public:
+	// onDeviceCreated, if set, is given the native ID3D12Device as soon as it exists, before the queues and the swap
+	// chain are made: for middleware (NVIDIA Streamline) that must know the device before those are created.
 	D3D12RenderContext(Window *window,
 					   uint framesInFlight = 3,
 					   uint swapchainImageCount = 3,
 					   bool useSoftwareAdapter = false,
-					   bool useHDR = false);
+					   bool useHDR = false,
+					   const DeviceCreatedCallback &onDeviceCreated = {});
 	~D3D12RenderContext() override;
 
 	D3D12Device *GetDevice() const

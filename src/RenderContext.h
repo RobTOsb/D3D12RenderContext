@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -1038,9 +1039,14 @@ protected:
 	bool useHDR_ = false;
 };
 
+// Called with the API's native device (ID3D12Device * for D3D12) as soon as it is created, before any queue or swap
+// chain: for middleware that must see the device first.
+using DeviceCreatedCallback = std::function<void(void *nativeDevice)>;
+
 RenderContext *CreateRenderContext(Window *window,
 								   RenderAPI api,
 								   uint framesInFlight,
 								   uint swapchainImageCount,
 								   bool useSoftwareAdapter = false,
-								   bool useHDR = false);
+								   bool useHDR = false,
+								   const DeviceCreatedCallback &onDeviceCreated = {});

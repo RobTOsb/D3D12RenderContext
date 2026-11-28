@@ -8,12 +8,14 @@ RenderContext *CreateRenderContext(Window *window,
                                    uint framesInFlight,
                                    uint swapchainImageCount,
                                    bool useSoftwareAdapter,
-                                   bool useHDR)
+                                   bool useHDR,
+                                   const DeviceCreatedCallback &onDeviceCreated)
 {
     switch (api)
     {
     case RenderAPI::D3D12:
-        return new D3D12RenderContext(window, framesInFlight, swapchainImageCount, useSoftwareAdapter, useHDR);
+        return new D3D12RenderContext(
+                window, framesInFlight, swapchainImageCount, useSoftwareAdapter, useHDR, onDeviceCreated);
     case RenderAPI::Vulkan:
         // Implement VulkanRenderContext creation
         return nullptr;
