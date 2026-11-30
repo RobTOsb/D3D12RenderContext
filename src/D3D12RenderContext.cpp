@@ -3257,6 +3257,34 @@ void D3D12RenderContext::DestroyResource(ResourceHandle handle)
 	resources_.erase(it);
 }
 
+void D3D12RenderContext::SwapTextures(ResourceHandle a, ResourceHandle b)
+{
+	ResourceEntry &first = resources_.at(a);
+	ResourceEntry &second = resources_.at(b);
+	if (first.isBuffer || second.isBuffer || !first.ownedResource || !second.ownedResource)
+	{
+		throw std::runtime_error("SwapTextures: both handles must own a texture.");
+	}
+	std::swap(first.ownedResource, second.ownedResource);
+	std::swap(first.resourcePtr, second.resourcePtr);
+	std::swap(first.currentLayout, second.currentLayout);
+	std::swap(first.currentSync, second.currentSync);
+	std::swap(first.currentAccess, second.currentAccess);
+
+	// Each view follows its texture, through a scratch slot of the CPU staging heap.
+	ID3D12Device *device = device_->GetNativeDevice().Get();
+	const D3D12_DESCRIPTOR_HEAP_TYPE type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+	const DescriptorHandle scratch = resourceDescriptorHeap_->AllocateDescriptor();
+	const CPUDescriptorHandle viewA = resourceDescriptorHeap_->GetCPUDescriptorHandle(first.descriptorIndex);
+	const CPUDescriptorHandle viewB = resourceDescriptorHeap_->GetCPUDescriptorHandle(second.descriptorIndex);
+	const CPUDescriptorHandle temp = resourceDescriptorHeap_->GetCPUDescriptorHandle(scratch);
+	device->CopyDescriptorsSimple(1, temp, viewA, type);
+	device->CopyDescriptorsSimple(1, viewA, viewB, type);
+	device->CopyDescriptorsSimple(1, viewB, temp, type);
+	resourceDescriptorHeap_->FreeResource(scratch);
+	resourceDescriptorHeap_->MarkDirty();
+}
+
 void D3D12RenderContext::RegisterSwapchainBackBuffers()
 {
 	for (ResourceHandle handle: backBufferHandles_)

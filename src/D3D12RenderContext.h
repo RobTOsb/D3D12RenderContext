@@ -231,6 +231,7 @@ public:
 					   ResourceSync syncAfter,
 					   ResourceAccess accessAfter) override;
 	void DestroyResource(ResourceHandle handle) override;
+	void SwapTextures(ResourceHandle a, ResourceHandle b) override;
 
 	void SetRecordingQueue(QueueType queue) override;
 	QueueType GetRecordingQueue() const override

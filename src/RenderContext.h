@@ -927,6 +927,10 @@ public:
 
 	virtual void DestroyResource(ResourceHandle handle) = 0;
 
+	// Swaps the textures behind two handles, views included, so a's bindless index reads b's texture from the next
+	// submit on. Work already submitted keeps the old views: destroy b only once it has finished.
+	virtual void SwapTextures(ResourceHandle a, ResourceHandle b) = 0;
+
 	virtual std::unique_ptr<ITextureCompressor> CreateTextureCompressor() = 0;
 
 	// Multi-queue recording
