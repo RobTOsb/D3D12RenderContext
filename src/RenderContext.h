@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -698,6 +699,38 @@ struct TLASInstance
 	uint32_t flags = TLASInstanceFlagNone; // TLASInstanceFlags
 };
 
+// A partitioned TLAS's capacities, fixed for its lifetime. Every instance has a slot below instanceCount, its
+// InstanceIndex() in shaders, and belongs to one of partitionCount partitions or to the global partition.
+struct PartitionedTLASDesc
+{
+	uint32_t instanceCount = 0;
+	uint32_t partitionCount = 1; // at least one
+	uint32_t maxInstancesPerPartition = 0;
+	uint32_t maxInstancesInGlobalPartition = 0;
+	bool preferFastBuild = false; // else fast trace
+};
+
+// PartitionedTLASInstance::partition of an instance in the global partition: one whose instances the PTLAS holds
+// one by one rather than in a partition's BVH, for the few instances that would bloat a partition's bounds or that
+// move all the time.
+static constexpr uint32_t PartitionedTLASGlobalPartition = 0xFFFFFFFFu;
+
+struct PartitionedTLASInstance
+{
+	AccelerationStructureHandle blas = InvalidAccelerationStructureHandle;
+	float transform[3][4] = {}; // row-major 3x4
+	uint32_t instanceID = 0;
+	uint32_t instanceMask = 0xFF;
+	uint32_t hitGroupIndex = 0;
+	uint32_t flags = TLASInstanceFlagNone; // TLASInstanceFlags, which a partitioned TLAS's instances share
+	uint32_t instanceIndex = 0; // its slot
+	uint32_t partition = 0; // below PartitionedTLASDesc::partitionCount, or PartitionedTLASGlobalPartition
+};
+
+// One instance write as a partitioned TLAS build reads it (EncodePartitionedTLASWrites): this many bytes, with the
+// row-major 3x4 transform as 12 floats at its start, so a shader can move instances by rewriting those.
+static constexpr uint32_t PartitionedTLASWriteStride = 104;
+
 enum class IndirectCommandType
 {
 	Dispatch,
@@ -837,6 +870,28 @@ public:
 	// handle; a BLAS's follows it to its compacted buffer, so ask again after BuildCompactedBLASes.
 	virtual ResourceHandle GetAccelerationStructureResource(AccelerationStructureHandle handle) = 0;
 	virtual void DestroyAccelerationStructure(AccelerationStructureHandle handle) = 0;
+
+	// Partitioned TLASes (the Raytracing2 preview). Traced, viewed and destroyed like a TLAS: GetAccelerationStructureSRV,
+	// GetAccelerationStructureResource and DestroyAccelerationStructure take their handles.
+	virtual bool SupportsPartitionedTLAS() const = 0;
+	// Makes count partitioned TLASes, each holding the instances (one per slot), and records their first builds on the
+	// recording list. Follow with UAVBarrierForAccelerationStructures before tracing them. Throws before recording
+	// anything if the device has none or the sizes are refused.
+	virtual std::vector<AccelerationStructureHandle> CreatePartitionedTLASes(const PartitionedTLASDesc &desc,
+																			 std::span<const PartitionedTLASInstance> instances,
+																			 uint32_t count) = 0;
+	// The instance writes a build reads, PartitionedTLASWriteStride bytes each, into out (that many bytes per instance),
+	// for buffers that UpdatePartitionedTLAS reads.
+	virtual void EncodePartitionedTLASWrites(std::span<const PartitionedTLASInstance> instances,
+											 std::span<std::byte> out) const = 0;
+	// Rewrites writeCount instances in place, from the writes at offset bytes (a multiple of 8) into buffer writes, on
+	// the recording list; only the partitions those instances are in, or were in, are rebuilt. The writes need
+	// rg::Access::AccelerationStructureBuildInput, the PTLAS AccelerationStructureBuildWrite. Builds share one scratch
+	// buffer, so they are serialised. Follow with UAVBarrierForAccelerationStructures before tracing it.
+	virtual void UpdatePartitionedTLAS(AccelerationStructureHandle handle,
+									   ResourceHandle writes,
+									   uint64_t offset,
+									   uint32_t writeCount) = 0;
 	virtual void UAVBarrierForAccelerationStructures() = 0;
 
 	// pipeline supplies the root signature for root-constants > 0; ignored otherwise (pass InvalidPipelineHandle).

@@ -157,6 +157,16 @@ public:
 	ResourceHandle GetAccelerationStructureResource(AccelerationStructureHandle handle) override;
 	void DestroyAccelerationStructure(AccelerationStructureHandle handle) override;
 	void UAVBarrierForAccelerationStructures() override;
+	bool SupportsPartitionedTLAS() const override;
+	std::vector<AccelerationStructureHandle> CreatePartitionedTLASes(const PartitionedTLASDesc &desc,
+																	 std::span<const PartitionedTLASInstance> instances,
+																	 uint32_t count) override;
+	void EncodePartitionedTLASWrites(std::span<const PartitionedTLASInstance> instances,
+									 std::span<std::byte> out) const override;
+	void UpdatePartitionedTLAS(AccelerationStructureHandle handle,
+							   ResourceHandle writes,
+							   uint64_t offset,
+							   uint32_t writeCount) override;
 
 	CommandSignatureHandle CreateCommandSignature(IndirectCommandType type,
 												  uint32_t rootConstantsSizeInBytes,
@@ -383,7 +393,8 @@ private:
 	{
 		BLAS,
 		TLAS,
-		OpacityMicromapArray
+		OpacityMicromapArray,
+		PartitionedTLAS
 	};
 
 	struct AccelerationStructureEntry
@@ -392,8 +403,20 @@ private:
 		std::unique_ptr<D3D12BottomLevelAS> blas;
 		std::unique_ptr<D3D12TopLevelAS> tlas;
 		std::unique_ptr<D3D12OpacityMicromapArray> opacityMicromaps;
+		std::unique_ptr<D3D12PartitionedTLAS> partitionedTlas;
 		ResourceHandle srvResourceHandle = InvalidResourceHandle; // lazily registered in resources_
 	};
+
+	// The buffer and address a TLAS or partitioned TLAS is traced from, or null for other kinds.
+	static D3D12Resource *TopLevelResource(const AccelerationStructureEntry &entry);
+	static D3D12_GPU_VIRTUAL_ADDRESS TopLevelAddress(const AccelerationStructureEntry &entry);
+	// The one scratch buffer every partitioned TLAS build uses in turn, grown to at least bytes.
+	D3D12_GPU_VIRTUAL_ADDRESS PartitionedTLASScratch(uint64_t bytes);
+	// Orders a partitioned TLAS build after the last one, whose scratch it reuses.
+	static void PartitionedTLASScratchBarrier(D3D12CommandList *cmdList);
+	std::unique_ptr<D3D12Resource> partitionedTlasScratch_;
+	uint64_t partitionedTlasScratchBytes_ = 0;
+	mutable int partitionedTlasSupport_ = -1; // -1 until SupportsPartitionedTLAS has looked
 	
 	std::unordered_map<AccelerationStructureHandle, AccelerationStructureEntry> accelerationStructures_;
 	std::vector<D3D12TLASInstanceDesc> ToNativeTLASInstances(std::span<const TLASInstance> instances) const;
@@ -436,6 +459,9 @@ private:
 		uint64_t computeFenceValue = 0;
 
 		bool listOpen[kQueueTypeCount] = {};
+		// Buffers this frame's commands read that nothing else keeps, released when the frame's slot comes round
+		// again (BeginFrame), after its fence.
+		std::vector<std::unique_ptr<D3D12Resource>> retired;
 	};
 
 	std::vector<PerFrameResources> perFrameResources_;

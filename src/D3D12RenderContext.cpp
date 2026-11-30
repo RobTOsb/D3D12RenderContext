@@ -7,9 +7,11 @@
 
 #include "fmtlog.h"
 
+#include <format>
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cstddef>
 #include <cstring>
 
 static uint64_t AlignUp(uint64_t size, uint64_t alignment)
@@ -147,6 +149,7 @@ void D3D12RenderContext::BeginFrame()
 	}
 	queueFences_[static_cast<uint32_t>(QueueType::Compute)]->Wait(frameResources.computeFenceValue);
 
+	frameResources.retired.clear();
 	frameResources.graphicsCommandAllocator->Reset();
 	frameResources.computeCommandAllocator->Reset();
 	recordingQueue_ = QueueType::Graphics;
@@ -1954,7 +1957,8 @@ void D3D12RenderContext::BuildAccelerationStructure(AccelerationStructureHandle 
 	}
 	else
 	{
-		throw std::runtime_error("BuildAccelerationStructure: opacity micromap arrays are built when created.");
+		throw std::runtime_error("BuildAccelerationStructure: opacity micromap arrays and partitioned TLASes are built "
+								 "when created.");
 	}
 }
 
@@ -2072,7 +2076,7 @@ void D3D12RenderContext::BuildCompactedBLASes(std::span<const AccelerationStruct
 ResourceHandle D3D12RenderContext::GetAccelerationStructureSRV(AccelerationStructureHandle handle)
 {
 	auto it = accelerationStructures_.find(handle);
-	if (it == accelerationStructures_.end() || it->second.kind != AccelerationStructureKind::TLAS)
+	if (it == accelerationStructures_.end() || TopLevelResource(it->second) == nullptr)
 	{
 		throw std::runtime_error("GetAccelerationStructureSRV: handle does not refer to a TLAS.");
 	}
@@ -2084,11 +2088,11 @@ ResourceHandle D3D12RenderContext::GetAccelerationStructureSRV(AccelerationStruc
 	}
 
 	const DescriptorHandle descriptorIndex =
-			resourceDescriptorHeap_->CreateAccelerationStructureSRV(entry.tlas->GetGPUVirtualAddress());
+			resourceDescriptorHeap_->CreateAccelerationStructureSRV(TopLevelAddress(entry));
 
 	const ResourceHandle resourceHandle = nextResourceHandle_++;
 	ResourceEntry &resourceEntry = resources_[resourceHandle];
-	resourceEntry.resourcePtr = entry.tlas->GetResource();
+	resourceEntry.resourcePtr = TopLevelResource(entry);
 	resourceEntry.isBuffer = true;
 	resourceEntry.descriptorIndex = descriptorIndex;
 	resourceEntry.currentLayout = ResourceLayout::Undefined;
@@ -2152,7 +2156,7 @@ ResourceHandle D3D12RenderContext::GetAccelerationStructureResource(Acceleration
 		throw std::runtime_error("GetAccelerationStructureResource: handle does not refer to a BLAS or TLAS.");
 	}
 	AccelerationStructureEntry &entry = it->second;
-	if (entry.kind == AccelerationStructureKind::TLAS)
+	if (TopLevelResource(entry) != nullptr)
 	{
 		return GetAccelerationStructureSRV(handle);
 	}
@@ -2175,6 +2179,239 @@ void D3D12RenderContext::UAVBarrierForAccelerationStructures()
 {
 	auto &frameResources = perFrameResources_[currentFrameIndex_];
 	RecordingList(frameResources)->EmitUAVBarrier();
+}
+
+D3D12Resource *D3D12RenderContext::TopLevelResource(const AccelerationStructureEntry &entry)
+{
+	switch (entry.kind)
+	{
+		case AccelerationStructureKind::TLAS: return entry.tlas->GetResource();
+		case AccelerationStructureKind::PartitionedTLAS: return entry.partitionedTlas->GetResource();
+		default: return nullptr;
+	}
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS D3D12RenderContext::TopLevelAddress(const AccelerationStructureEntry &entry)
+{
+	switch (entry.kind)
+	{
+		case AccelerationStructureKind::TLAS: return entry.tlas->GetGPUVirtualAddress();
+		case AccelerationStructureKind::PartitionedTLAS: return entry.partitionedTlas->GetGPUVirtualAddress();
+		default: return 0;
+	}
+}
+
+bool D3D12RenderContext::SupportsPartitionedTLAS() const
+{
+	if (partitionedTlasSupport_ < 0)
+	{
+		// The device may report it while its command lists (Streamline's proxies, say) do not pass the interface on.
+		bool supported = device_->SupportsPartitionedTLAS();
+		if (perFrameResources_.empty())
+		{
+			return supported; // asked again once the command lists exist
+		}
+		if (supported && !perFrameResources_[0].graphicsCommandList->SupportsRTASOperations())
+		{
+			logw("Partitioned TLAS: the device supports it, but its command lists have no "
+				 "ID3D12CommandListRaytracing2; using ordinary TLASes");
+			supported = false;
+		}
+		partitionedTlasSupport_ = supported ? 1 : 0;
+	}
+	return partitionedTlasSupport_ != 0;
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS D3D12RenderContext::PartitionedTLASScratch(uint64_t bytes)
+{
+	if (bytes > partitionedTlasScratchBytes_)
+	{
+		// Builds of frames still in flight may use the old one.
+		if (partitionedTlasScratch_ != nullptr)
+		{
+			perFrameResources_[currentFrameIndex_].retired.push_back(std::move(partitionedTlasScratch_));
+		}
+		partitionedTlasScratchBytes_ = AlignUp(bytes, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT);
+		partitionedTlasScratch_ = device_->CreateAccelerationStructureBuffer(partitionedTlasScratchBytes_, true);
+		partitionedTlasScratch_->SetName(L"PartitionedTLASScratch");
+	}
+	return partitionedTlasScratch_->GetResource()->GetGPUVirtualAddress();
+}
+
+void D3D12RenderContext::PartitionedTLASScratchBarrier(D3D12CommandList *cmdList)
+{
+	cmdList->SetGlobalBarrier(D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+							  D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+							  D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+							  D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+}
+
+void D3D12RenderContext::EncodePartitionedTLASWrites(std::span<const PartitionedTLASInstance> instances,
+													 std::span<std::byte> out) const
+{
+	static_assert(sizeof(D3D12_RTAS_PARTITIONED_TLAS_OPERATION_WRITE_INSTANCE_ARGS) == PartitionedTLASWriteStride);
+	static_assert(offsetof(D3D12_RTAS_PARTITIONED_TLAS_OPERATION_WRITE_INSTANCE_ARGS, Transform) == 0);
+	// The TLAS instance flags it takes keep their values.
+	static_assert(static_cast<uint32_t>(D3D12_RTAS_PARTITIONED_TLAS_INSTANCE_FLAG_FORCE_OMM_2_STATE) ==
+				  TLASInstanceFlagForceOpacityMicromap2State);
+	static_assert(PartitionedTLASGlobalPartition ==
+				  static_cast<uint32_t>(D3D12_RTAS_PARTITIONED_TLAS_PARTITION_INDEX_GLOBAL_PARTITION));
+	if (out.size() < instances.size() * PartitionedTLASWriteStride)
+	{
+		throw std::runtime_error("EncodePartitionedTLASWrites: the output is too small.");
+	}
+	for (size_t i = 0; i < instances.size(); ++i)
+	{
+		const PartitionedTLASInstance &instance = instances[i];
+		auto blasIt = accelerationStructures_.find(instance.blas);
+		if (blasIt == accelerationStructures_.end() || blasIt->second.kind != AccelerationStructureKind::BLAS)
+		{
+			throw std::runtime_error("EncodePartitionedTLASWrites: invalid BLAS handle.");
+		}
+		D3D12_RTAS_PARTITIONED_TLAS_OPERATION_WRITE_INSTANCE_ARGS args = {};
+		std::memcpy(args.Transform, instance.transform, sizeof(args.Transform));
+		args.InstanceID = instance.instanceID;
+		args.InstanceMask = instance.instanceMask;
+		args.InstanceContributionToHitGroupIndex = instance.hitGroupIndex;
+		args.InstanceFlags = instance.flags;
+		args.AccelerationStructure = blasIt->second.blas->GetGPUVirtualAddress();
+		args.InstanceIndex = instance.instanceIndex;
+		args.PartitionIndex = instance.partition;
+		std::memcpy(out.data() + i * PartitionedTLASWriteStride, &args, sizeof(args));
+	}
+}
+
+std::vector<AccelerationStructureHandle> D3D12RenderContext::CreatePartitionedTLASes(
+		const PartitionedTLASDesc &desc, std::span<const PartitionedTLASInstance> instances, uint32_t count)
+{
+	if (!SupportsPartitionedTLAS())
+	{
+		throw std::runtime_error("CreatePartitionedTLASes: the device has no partitioned TLAS.");
+	}
+	if (instances.size() > desc.instanceCount || desc.partitionCount == 0 || count == 0)
+	{
+		throw std::runtime_error("CreatePartitionedTLASes: more instances than slots, no partitions or none to make.");
+	}
+
+	D3D12_RTAS_PARTITIONED_TLAS_INPUTS_DESC inputs = {};
+	inputs.Flags = desc.preferFastBuild ? D3D12_RTAS_PARTITIONED_TLAS_FLAG_FAST_BUILD
+										: D3D12_RTAS_PARTITIONED_TLAS_FLAG_FAST_TRACE;
+	inputs.InstanceCount = desc.instanceCount;
+	inputs.MaxInstancePerPartitionCount = desc.maxInstancesPerPartition;
+	inputs.PartitionCount = desc.partitionCount;
+	inputs.MaxInstanceInGlobalPartitionCount = desc.maxInstancesInGlobalPartition;
+
+	// Every PTLAS of the set is as large as the inputs say, whatever is written to it. Refused here, before anything
+	// is made, if the set and its first writes would not fit in the video memory still free, as the driver may remove
+	// the device rather than fail an allocation it cannot back.
+	const D3D12_RTAS_OPERATION_PREBUILD_INFO prebuild = D3D12PartitionedTLAS::Prebuild(device_.get(), inputs);
+	const uint64_t writeBytesNeeded = static_cast<uint64_t>(instances.size()) * PartitionedTLASWriteStride;
+	const uint64_t needed = prebuild.ResultDataMaxSizeInBytes * count + prebuild.ScratchDataSizeInBytes;
+	constexpr double kMiB = 1024.0 * 1024.0;
+	logi("Partitioned TLAS: {} instance(s), {} partition(s) of up to {}, up to {} global: {:.1f} MB each (x{}), "
+		 "{:.1f} MB of scratch, {:.1f} MB of first writes",
+		 inputs.InstanceCount,
+		 inputs.PartitionCount,
+		 inputs.MaxInstancePerPartitionCount,
+		 inputs.MaxInstanceInGlobalPartitionCount,
+		 prebuild.ResultDataMaxSizeInBytes / kMiB,
+		 count,
+		 prebuild.ScratchDataSizeInBytes / kMiB,
+		 writeBytesNeeded / kMiB);
+	uint64_t budget = 0;
+	uint64_t usage = 0;
+	if (device_->QueryLocalVideoMemory(budget, usage))
+	{
+		const uint64_t free = budget > usage ? budget - usage : 0;
+		if (needed > free / 4 * 3)
+		{
+			throw std::runtime_error(std::format("partitioned TLASes need {:.0f} MB, and only {:.0f} MB of the {:.0f} MB "
+												 "video memory budget is free",
+												 needed / kMiB,
+												 free / kMiB,
+												 budget / kMiB));
+		}
+	}
+
+	// Made before anything is recorded, so a refusal leaves nothing behind.
+	std::vector<std::unique_ptr<D3D12PartitionedTLAS>> made;
+	for (uint32_t i = 0; i < count; ++i)
+	{
+		made.push_back(std::make_unique<D3D12PartitionedTLAS>(device_.get(), inputs, framesInFlight_));
+	}
+
+	// One upload of the writes, which every first build reads, kept until this frame's commands are done.
+	const uint64_t writeBytes = static_cast<uint64_t>(instances.size()) * PartitionedTLASWriteStride;
+	D3D12_RESOURCE_DESC1 uploadDesc = {};
+	uploadDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	uploadDesc.Width = std::max<uint64_t>(writeBytes, PartitionedTLASWriteStride);
+	uploadDesc.Height = 1;
+	uploadDesc.DepthOrArraySize = 1;
+	uploadDesc.MipLevels = 1;
+	uploadDesc.Format = DXGI_FORMAT_UNKNOWN;
+	uploadDesc.SampleDesc = { 1, 0 };
+	uploadDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	std::unique_ptr<D3D12Buffer> upload =
+			device_->CreateBuffer(uploadDesc, D3D12_HEAP_TYPE_UPLOAD, D3D12_BARRIER_LAYOUT_UNDEFINED);
+	upload->SetName(L"PartitionedTLASFirstWrites");
+	upload->Map();
+	EncodePartitionedTLASWrites(instances,
+								std::span<std::byte>(static_cast<std::byte *>(upload->GetMappedData()), writeBytes));
+	upload->Unmap(0, { 0, static_cast<SIZE_T>(writeBytes) });
+
+	const D3D12_GPU_VIRTUAL_ADDRESS scratch = PartitionedTLASScratch(made.front()->GetScratchSize());
+	auto &frameResources = perFrameResources_[currentFrameIndex_];
+	D3D12CommandList *cmdList = RecordingList(frameResources);
+	std::vector<AccelerationStructureHandle> handles;
+	for (std::unique_ptr<D3D12PartitionedTLAS> &ptlas: made)
+	{
+		PartitionedTLASScratchBarrier(cmdList);
+		ptlas->WriteInstances(cmdList,
+							  currentFrame_,
+							  upload->GetResource()->GetGPUVirtualAddress(),
+							  static_cast<uint32_t>(instances.size()),
+							  scratch,
+							  true);
+		AccelerationStructureEntry entry;
+		entry.kind = AccelerationStructureKind::PartitionedTLAS;
+		entry.partitionedTlas = std::move(ptlas);
+		const AccelerationStructureHandle handle = nextAccelerationStructureHandle_++;
+		accelerationStructures_[handle] = std::move(entry);
+		handles.push_back(handle);
+	}
+	frameResources.retired.push_back(std::move(upload));
+	return handles;
+}
+
+void D3D12RenderContext::UpdatePartitionedTLAS(AccelerationStructureHandle handle,
+											   ResourceHandle writes,
+											   uint64_t offset,
+											   uint32_t writeCount)
+{
+	auto it = accelerationStructures_.find(handle);
+	if (it == accelerationStructures_.end() || it->second.kind != AccelerationStructureKind::PartitionedTLAS)
+	{
+		throw std::runtime_error("UpdatePartitionedTLAS: handle does not refer to a partitioned TLAS.");
+	}
+	auto writesIt = resources_.find(writes);
+	if (writesIt == resources_.end() || !writesIt->second.isBuffer || (offset % 8) != 0)
+	{
+		throw std::runtime_error("UpdatePartitionedTLAS: the writes must be a buffer, at a multiple of 8 bytes.");
+	}
+	if (writeCount == 0)
+	{
+		return;
+	}
+	D3D12PartitionedTLAS &ptlas = *it->second.partitionedTlas;
+	const D3D12_GPU_VIRTUAL_ADDRESS scratch = PartitionedTLASScratch(ptlas.GetScratchSize());
+	D3D12CommandList *cmdList = RecordingList(perFrameResources_[currentFrameIndex_]);
+	PartitionedTLASScratchBarrier(cmdList);
+	ptlas.WriteInstances(cmdList,
+						 currentFrame_,
+						 writesIt->second.resourcePtr->GetResource()->GetGPUVirtualAddress() + offset,
+						 writeCount,
+						 scratch,
+						 false);
 }
 
 void D3D12RenderContext::DestroyAccelerationStructure(AccelerationStructureHandle handle)
