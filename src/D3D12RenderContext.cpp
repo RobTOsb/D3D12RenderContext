@@ -2584,9 +2584,8 @@ static D3D12_RESOURCE_DESC1 MakeBufferResourceDesc(const BufferDesc &desc)
 	return resourceDesc;
 }
 
-ResourceHandle D3D12RenderContext::CreateTextureResourceAndView(const TextureDesc &desc,
-																ResourceViewType viewType,
-																D3D12Texture **outTexture)
+// Touches only the device, so any thread may call it.
+std::unique_ptr<D3D12Texture> D3D12RenderContext::MakeTexture(const TextureDesc &desc)
 {
 	const D3D12_RESOURCE_DESC1 resourceDesc = MakeTextureResourceDesc(desc);
 	D3D12_CLEAR_VALUE clearValue;
@@ -2600,7 +2599,22 @@ ResourceHandle D3D12RenderContext::CreateTextureResourceAndView(const TextureDes
 	{
 		texture->SetName(desc.debugName);
 	}
+	return texture;
+}
 
+ResourceHandle D3D12RenderContext::CreateTextureResourceAndView(const TextureDesc &desc,
+																ResourceViewType viewType,
+																D3D12Texture **outTexture)
+{
+	std::unique_ptr<D3D12Texture> texture = MakeTexture(desc);
+	*outTexture = texture.get();
+	return RegisterTexture(std::move(texture), desc, viewType);
+}
+
+ResourceHandle D3D12RenderContext::RegisterTexture(std::unique_ptr<D3D12Texture> texture,
+												   const TextureDesc &desc,
+												   ResourceViewType viewType)
+{
 	TextureViewDesc viewDesc;
 	viewDesc.format = desc.format;
 	viewDesc.viewType = viewType;
@@ -2610,7 +2624,6 @@ ResourceHandle D3D12RenderContext::CreateTextureResourceAndView(const TextureDes
 	const ResourceHandle handle = nextResourceHandle_++;
 	ResourceEntry &entry = resources_[handle];
 	entry.resourcePtr = texture.get();
-	*outTexture = texture.get();
 	entry.ownedResource = std::move(texture);
 	entry.isBuffer = false;
 	entry.descriptorIndex = descriptorIndex;
@@ -2833,105 +2846,106 @@ ResourceHandle D3D12RenderContext::CreateTexture(const TextureDesc &desc,
 		}
 		UploadBatchEntry &batchEntry = batchIt->second;
 
-		const DXGI_FORMAT dxgiFormat = static_cast<DXGI_FORMAT>(desc.format);
+		batchEntry.stagingBuffers.push_back(RecordTextureUpload(*batchEntry.cmdList, texture, desc, mipData));
+		batchEntry.hasCopyWork = true;
 
-		std::vector<uint64_t> mipOffsets(mipData.size());
-		std::vector<uint32_t> mipAlignedPitches(mipData.size());
-		uint64_t totalStagingSize = 0;
-		for (uint32_t m = 0; m < mipData.size(); ++m)
+		// Copy queue's barrier bypasses normal TransitionResource bookkeeping - update tracked state directly.
+		ResourceEntry &trackedEntry = resources_[handle];
+		trackedEntry.currentLayout = ResourceLayout::Common;
+		trackedEntry.currentSync = ResourceSync::Copy;
+		trackedEntry.currentAccess = ResourceAccess::CopyDest;
+	}
+
+	return handle;
+}
+
+// Fills a staging buffer with the mips and records their copies into texture, leaving it in the common layout.
+std::unique_ptr<D3D12Buffer> D3D12RenderContext::RecordTextureUpload(D3D12CommandList &cmdList,
+																	 D3D12Texture *texture,
+																	 const TextureDesc &desc,
+																	 std::span<const TextureMipData> mipData)
+{
+	const DXGI_FORMAT dxgiFormat = static_cast<DXGI_FORMAT>(desc.format);
+
+	std::vector<uint64_t> mipOffsets(mipData.size());
+	std::vector<uint32_t> mipAlignedPitches(mipData.size());
+	uint64_t totalStagingSize = 0;
+	for (uint32_t m = 0; m < mipData.size(); ++m)
+	{
+		const uint32_t alignedPitch =
+				static_cast<uint32_t>(AlignUp(mipData[m].rowPitch, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+		// Placed footprints must start on a 512-byte boundary, which a mip with an odd row count
+		// (or a single row) would otherwise leave the next one off.
+		totalStagingSize = AlignUp(totalStagingSize, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+		mipOffsets[m] = totalStagingSize;
+		mipAlignedPitches[m] = alignedPitch;
+		const uint32_t depth = std::max(1u, mipData[m].depth);
+		totalStagingSize += static_cast<uint64_t>(alignedPitch) * mipData[m].rowCount * depth;
+	}
+
+	D3D12_RESOURCE_DESC1 stagingDesc = {};
+	stagingDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	stagingDesc.Width = totalStagingSize;
+	stagingDesc.Height = 1;
+	stagingDesc.DepthOrArraySize = 1;
+	stagingDesc.MipLevels = 1;
+	stagingDesc.Format = DXGI_FORMAT_UNKNOWN;
+	stagingDesc.SampleDesc = { 1, 0 };
+	stagingDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+	std::unique_ptr<D3D12Buffer> staging =
+			device_->CreateBuffer(stagingDesc, D3D12_HEAP_TYPE_UPLOAD, D3D12_BARRIER_LAYOUT_UNDEFINED);
+	staging->Map();
+	uint8_t *stagingBase = static_cast<uint8_t *>(staging->GetMappedData());
+
+	for (uint32_t m = 0; m < mipData.size(); ++m)
+	{
+		uint8_t *dst = stagingBase + mipOffsets[m];
+		const uint8_t *src = static_cast<const uint8_t *>(mipData[m].pixels);
+		const uint32_t depth = std::max(1u, mipData[m].depth);
+		const uint32_t totalRows = mipData[m].rowCount * depth;
+		for (uint32_t row = 0; row < totalRows; ++row)
+			std::memcpy(dst + row * mipAlignedPitches[m], src + row * mipData[m].rowPitch, mipData[m].rowPitch);
+	}
+	staging->Unmap();
+
+	// Copy-queue command lists only support COMMON as a texture layout (not COPY_DEST).
+	cmdList.SetTextureBarrier(texture,
+										  D3D12_BARRIER_LAYOUT_UNDEFINED,
+										  D3D12_BARRIER_SYNC_NONE,
+										  D3D12_BARRIER_ACCESS_NO_ACCESS,
+										  D3D12_BARRIER_LAYOUT_COMMON,
+										  D3D12_BARRIER_SYNC_COPY,
+										  D3D12_BARRIER_ACCESS_COPY_DEST);
+
+	ID3D12GraphicsCommandList *nativeCmdList = cmdList.GetNativeCommandList().Get();
+	for (uint32_t m = 0; m < mipData.size(); ++m)
+	{
+		uint32_t mipWidth = std::max(1u, desc.width >> m);
+		uint32_t mipHeight = std::max(1u, desc.height >> m);
+		const uint32_t mipDepth = std::max(1u, mipData[m].depth);
+		if (DirectX::IsCompressed(dxgiFormat))
 		{
-			const uint32_t alignedPitch =
-					static_cast<uint32_t>(AlignUp(mipData[m].rowPitch, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-			// Placed footprints must start on a 512-byte boundary, which a mip with an odd row count
-			// (or a single row) would otherwise leave the next one off.
-			totalStagingSize = AlignUp(totalStagingSize, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-			mipOffsets[m] = totalStagingSize;
-			mipAlignedPitches[m] = alignedPitch;
-			const uint32_t depth = std::max(1u, mipData[m].depth);
-			totalStagingSize += static_cast<uint64_t>(alignedPitch) * mipData[m].rowCount * depth;
+			// Block-compressed footprints cover whole 4x4 blocks, even for the mips below 4x4.
+			mipWidth = static_cast<uint32_t>(AlignUp(mipWidth, 4));
+			mipHeight = static_cast<uint32_t>(AlignUp(mipHeight, 4));
 		}
 
-		D3D12_RESOURCE_DESC1 stagingDesc = {};
-		stagingDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-		stagingDesc.Width = totalStagingSize;
-		stagingDesc.Height = 1;
-		stagingDesc.DepthOrArraySize = 1;
-		stagingDesc.MipLevels = 1;
-		stagingDesc.Format = DXGI_FORMAT_UNKNOWN;
-		stagingDesc.SampleDesc = { 1, 0 };
-		stagingDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
+		dstLoc.pResource = texture->GetResource();
+		dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+		dstLoc.SubresourceIndex = m;
 
-		std::unique_ptr<D3D12Buffer> staging =
-				device_->CreateBuffer(stagingDesc, D3D12_HEAP_TYPE_UPLOAD, D3D12_BARRIER_LAYOUT_UNDEFINED);
-		staging->Map();
-		uint8_t *stagingBase = static_cast<uint8_t *>(staging->GetMappedData());
-
-		for (uint32_t m = 0; m < mipData.size(); ++m)
+		if (mipDepth > 1)
 		{
-			uint8_t *dst = stagingBase + mipOffsets[m];
-			const uint8_t *src = static_cast<const uint8_t *>(mipData[m].pixels);
-			const uint32_t depth = std::max(1u, mipData[m].depth);
-			const uint32_t totalRows = mipData[m].rowCount * depth;
-			for (uint32_t row = 0; row < totalRows; ++row)
-				std::memcpy(dst + row * mipAlignedPitches[m], src + row * mipData[m].rowPitch, mipData[m].rowPitch);
-		}
-		staging->Unmap();
-
-		// Copy-queue command lists only support COMMON as a texture layout (not COPY_DEST).
-		batchEntry.cmdList->SetTextureBarrier(texture,
-											  D3D12_BARRIER_LAYOUT_UNDEFINED,
-											  D3D12_BARRIER_SYNC_NONE,
-											  D3D12_BARRIER_ACCESS_NO_ACCESS,
-											  D3D12_BARRIER_LAYOUT_COMMON,
-											  D3D12_BARRIER_SYNC_COPY,
-											  D3D12_BARRIER_ACCESS_COPY_DEST);
-
-		ID3D12GraphicsCommandList *nativeCmdList = batchEntry.cmdList->GetNativeCommandList().Get();
-		for (uint32_t m = 0; m < mipData.size(); ++m)
-		{
-			uint32_t mipWidth = std::max(1u, desc.width >> m);
-			uint32_t mipHeight = std::max(1u, desc.height >> m);
-			const uint32_t mipDepth = std::max(1u, mipData[m].depth);
-			if (DirectX::IsCompressed(dxgiFormat))
-			{
-				// Block-compressed footprints cover whole 4x4 blocks, even for the mips below 4x4.
-				mipWidth = static_cast<uint32_t>(AlignUp(mipWidth, 4));
-				mipHeight = static_cast<uint32_t>(AlignUp(mipHeight, 4));
-			}
-
-			D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
-			dstLoc.pResource = texture->GetResource();
-			dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-			dstLoc.SubresourceIndex = m;
-
-			if (mipDepth > 1)
-			{
-				// One CopyTextureRegion per depth slice: some drivers mishandle a single
-				// placed-footprint copy whose Depth > 1, so each slice is addressed individually via
-				// dstZ/srcBox instead of relying on the footprint's Depth field.
-				for (uint32_t z = 0; z < mipDepth; ++z)
-				{
-					D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
-					footprint.Offset =
-							mipOffsets[m] + static_cast<uint64_t>(z) * mipAlignedPitches[m] * mipData[m].rowCount;
-					footprint.Footprint.Format = dxgiFormat;
-					footprint.Footprint.Width = mipWidth;
-					footprint.Footprint.Height = mipHeight;
-					footprint.Footprint.Depth = 1;
-					footprint.Footprint.RowPitch = mipAlignedPitches[m];
-
-					D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
-					srcLoc.pResource = staging->GetResource();
-					srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-					srcLoc.PlacedFootprint = footprint;
-
-					nativeCmdList->CopyTextureRegion(&dstLoc, 0, 0, z, &srcLoc, nullptr);
-				}
-			}
-			else
+			// One CopyTextureRegion per depth slice: some drivers mishandle a single
+			// placed-footprint copy whose Depth > 1, so each slice is addressed individually via
+			// dstZ/srcBox instead of relying on the footprint's Depth field.
+			for (uint32_t z = 0; z < mipDepth; ++z)
 			{
 				D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
-				footprint.Offset = mipOffsets[m];
+				footprint.Offset =
+						mipOffsets[m] + static_cast<uint64_t>(z) * mipAlignedPitches[m] * mipData[m].rowCount;
 				footprint.Footprint.Format = dxgiFormat;
 				footprint.Footprint.Width = mipWidth;
 				footprint.Footprint.Height = mipHeight;
@@ -2943,21 +2957,28 @@ ResourceHandle D3D12RenderContext::CreateTexture(const TextureDesc &desc,
 				srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 				srcLoc.PlacedFootprint = footprint;
 
-				nativeCmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+				nativeCmdList->CopyTextureRegion(&dstLoc, 0, 0, z, &srcLoc, nullptr);
 			}
 		}
+		else
+		{
+			D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
+			footprint.Offset = mipOffsets[m];
+			footprint.Footprint.Format = dxgiFormat;
+			footprint.Footprint.Width = mipWidth;
+			footprint.Footprint.Height = mipHeight;
+			footprint.Footprint.Depth = 1;
+			footprint.Footprint.RowPitch = mipAlignedPitches[m];
 
-		batchEntry.hasCopyWork = true;
-		batchEntry.stagingBuffers.push_back(std::move(staging));
+			D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
+			srcLoc.pResource = staging->GetResource();
+			srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+			srcLoc.PlacedFootprint = footprint;
 
-		// Copy queue's barrier bypasses normal TransitionResource bookkeeping - update tracked state directly.
-		ResourceEntry &trackedEntry = resources_[handle];
-		trackedEntry.currentLayout = ResourceLayout::Common;
-		trackedEntry.currentSync = ResourceSync::Copy;
-		trackedEntry.currentAccess = ResourceAccess::CopyDest;
+			nativeCmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+		}
 	}
-
-	return handle;
+	return staging;
 }
 
 void D3D12RenderContext::EndUpload(UploadBatchHandle batch)
@@ -2979,6 +3000,46 @@ void D3D12RenderContext::EndUpload(UploadBatchHandle batch)
 	}
 
 	uploadBatches_.erase(batchIt);
+}
+
+namespace
+{
+	struct D3D12DetachedTexture : DetachedTexture
+	{
+		TextureDesc desc;
+		std::unique_ptr<D3D12Texture> texture;
+	};
+} // namespace
+
+std::unique_ptr<DetachedTexture> D3D12RenderContext::CreateDetachedTexture(const TextureDesc &desc,
+																			std::span<const TextureMipData> mipData)
+{
+	// The device, its allocator and the copy queue are free-threaded; the command list and fence are this call's own.
+	auto detached = std::make_unique<D3D12DetachedTexture>();
+	detached->desc = desc;
+	detached->texture = MakeTexture(desc);
+
+	std::unique_ptr<D3D12CommandList> cmdList = device_->CreateCommandList(D3D12CommandListType::Copy);
+	std::unique_ptr<D3D12Fence> fence = device_->CreateFence(0);
+	cmdList->BeginCommandList();
+	const std::unique_ptr<D3D12Buffer> staging = RecordTextureUpload(*cmdList, detached->texture.get(), desc, mipData);
+	cmdList->EndCommandList();
+	D3D12CommandList *cmds[] = { cmdList.get() };
+	copyQueue_->ExecuteCommandLists(cmds, 1, { .fence = fence.get(), .signalValue = 1 });
+	fence->Wait(1);
+	return detached;
+}
+
+ResourceHandle D3D12RenderContext::AttachTexture(std::unique_ptr<DetachedTexture> texture, ResourceViewType viewType)
+{
+	auto &detached = static_cast<D3D12DetachedTexture &>(*texture);
+	const ResourceHandle handle = RegisterTexture(std::move(detached.texture), detached.desc, viewType);
+	// As the copy queue left it.
+	ResourceEntry &entry = resources_[handle];
+	entry.currentLayout = ResourceLayout::Common;
+	entry.currentSync = ResourceSync::Copy;
+	entry.currentAccess = ResourceAccess::CopyDest;
+	return handle;
 }
 
 ResourceHandle D3D12RenderContext::CreateUploadBuffer(const BufferDesc &desc,
@@ -3282,7 +3343,8 @@ void D3D12RenderContext::SwapTextures(ResourceHandle a, ResourceHandle b)
 	device->CopyDescriptorsSimple(1, viewA, viewB, type);
 	device->CopyDescriptorsSimple(1, viewB, temp, type);
 	resourceDescriptorHeap_->FreeResource(scratch);
-	resourceDescriptorHeap_->MarkDirty();
+	resourceDescriptorHeap_->MarkDirty(first.descriptorIndex);
+	resourceDescriptorHeap_->MarkDirty(second.descriptorIndex);
 }
 
 void D3D12RenderContext::RegisterSwapchainBackBuffers()

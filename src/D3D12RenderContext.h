@@ -232,6 +232,9 @@ public:
 					   ResourceAccess accessAfter) override;
 	void DestroyResource(ResourceHandle handle) override;
 	void SwapTextures(ResourceHandle a, ResourceHandle b) override;
+	std::unique_ptr<DetachedTexture> CreateDetachedTexture(const TextureDesc &desc,
+														   std::span<const TextureMipData> mipData) override;
+	ResourceHandle AttachTexture(std::unique_ptr<DetachedTexture> texture, ResourceViewType viewType) override;
 
 	void SetRecordingQueue(QueueType queue) override;
 	QueueType GetRecordingQueue() const override
@@ -281,6 +284,14 @@ private:
 	ResourceHandle CreateTextureResourceAndView(const TextureDesc &desc,
 												ResourceViewType viewType,
 												D3D12Texture **outTexture);
+	std::unique_ptr<D3D12Texture> MakeTexture(const TextureDesc &desc);
+	ResourceHandle RegisterTexture(std::unique_ptr<D3D12Texture> texture,
+								   const TextureDesc &desc,
+								   ResourceViewType viewType);
+	std::unique_ptr<D3D12Buffer> RecordTextureUpload(D3D12CommandList &cmdList,
+													 D3D12Texture *texture,
+													 const TextureDesc &desc,
+													 std::span<const TextureMipData> mipData);
 	ResourceHandle CreateBufferResourceAndView(const BufferDesc &desc,
 											   ResourceViewType viewType,
 											   D3D12Buffer **outBuffer);

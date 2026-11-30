@@ -569,6 +569,13 @@ struct TextureMipData
 using UploadBatchHandle = uint32_t;
 static constexpr UploadBatchHandle InvalidUploadBatchHandle = UINT32_MAX;
 
+// A texture made and filled on another thread (CreateDetachedTexture), which has no handle until AttachTexture.
+class DetachedTexture
+{
+public:
+	virtual ~DetachedTexture() = default;
+};
+
 using ShaderTableHandle = int16;
 static constexpr ShaderTableHandle InvalidShaderTableHandle = -1;
 
@@ -930,6 +937,12 @@ public:
 	// Swaps the textures behind two handles, views included, so a's bindless index reads b's texture from the next
 	// submit on. Work already submitted keeps the old views: destroy b only once it has finished.
 	virtual void SwapTextures(ResourceHandle a, ResourceHandle b) = 0;
+
+	// Thread-safe, for a loader thread: makes a texture and copies the mips in on the copy queue, returning once the
+	// copy is done. It touches none of the context's handles; AttachTexture, on the context's thread, gives it one.
+	virtual std::unique_ptr<DetachedTexture> CreateDetachedTexture(const TextureDesc &desc,
+																   std::span<const TextureMipData> mipData) = 0;
+	virtual ResourceHandle AttachTexture(std::unique_ptr<DetachedTexture> texture, ResourceViewType viewType) = 0;
 
 	virtual std::unique_ptr<ITextureCompressor> CreateTextureCompressor() = 0;
 
