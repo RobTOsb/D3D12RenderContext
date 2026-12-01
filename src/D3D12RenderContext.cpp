@@ -8,6 +8,8 @@
 #include "fmtlog.h"
 
 #include <format>
+#include <execution>
+#include <numeric>
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -3341,7 +3343,25 @@ void D3D12RenderContext::UpdateUploadBuffer(ResourceHandle handle,
 		throw std::runtime_error("UpdateUploadBuffer: resource is not a persistently-mapped upload buffer.");
 	}
 
-	std::memcpy(static_cast<uint8_t *>(it->second.mappedData) + offset, data, sizeInBytes);
+	uint8_t *destination = static_cast<uint8_t *>(it->second.mappedData) + offset;
+	const uint8_t *source = static_cast<const uint8_t *>(data);
+	// A large write in parallel chunks: one thread falls well short of what write-combined memory takes.
+	constexpr uint64_t kChunk = 2ull << 20;
+	if (sizeInBytes < 4 * kChunk)
+	{
+		std::memcpy(destination, source, sizeInBytes);
+		return;
+	}
+	std::vector<uint64_t> chunks((sizeInBytes + kChunk - 1) / kChunk);
+	std::iota(chunks.begin(), chunks.end(), uint64_t{ 0 });
+	std::for_each(std::execution::par,
+				  chunks.begin(),
+				  chunks.end(),
+				  [&](uint64_t chunk)
+				  {
+					  const uint64_t begin = chunk * kChunk;
+					  std::memcpy(destination + begin, source + begin, std::min(kChunk, sizeInBytes - begin));
+				  });
 }
 
 void D3D12RenderContext::CopyTexture(ResourceHandle dstHandle, ResourceHandle srcHandle)
