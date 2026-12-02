@@ -605,6 +605,7 @@ struct RaytracingPipelineDesc
 			defines; // Slang preprocessor defines ("NAME" or "NAME=VALUE"); use them for shader permutations
 	std::string profile = "lib_6_6"; // DXIL library target, "lib_6_9" for HitObject / MaybeReorderThread
 	bool allowOpacityMicromaps = false;
+	bool allowClusteredGeometry = false;
 };
 
 // DXR 1.2 shader execution reordering (HitObject and MaybeReorderThread in lib_6_9 shaders).
@@ -725,11 +726,80 @@ struct PartitionedTLASInstance
 	uint32_t flags = TLASInstanceFlagNone; // TLASInstanceFlags, which a partitioned TLAS's instances share
 	uint32_t instanceIndex = 0; // its slot
 	uint32_t partition = 0; // below PartitionedTLASDesc::partitionCount, or PartitionedTLASGlobalPartition
+	// A BLAS by its GPU address instead of blas (a cluster BLAS, which has no handle), when not 0.
+	uint64_t blasAddress = 0;
+	// World bounds the build takes instead of the BLAS's own. An instance whose BLAS the GPU changes later (an
+	// UPDATE_INSTANCE operation) needs them, covering every BLAS it will have.
+	bool explicitBounds = false;
+	float boundsMin[3] = {};
+	float boundsMax[3] = {};
 };
 
 // One instance write as a partitioned TLAS build reads it (EncodePartitionedTLASWrites): this many bytes, with the
 // row-major 3x4 transform as 12 floats at its start, so a shader can move instances by rewriting those.
 static constexpr uint32_t PartitionedTLASWriteStride = 104;
+
+// Cluster acceleration structures (the Raytracing2 preview: CLASes built from triangles, and cluster BLASes built from
+// CLASes), on the device capability partitioned TLASes need. Their arguments are D3D12's own structures, which the
+// GPU or the CPU writes into buffers: D3D12_RTAS_OPERATION_BUILD_CLAS_FROM_TRIANGLES_ARGS (ClusterTrianglesArgsSize
+// bytes) and D3D12_RTAS_OPERATION_BUILD_BLAS_FROM_CLAS_ARGS (ClusterBLASArgsSize bytes).
+static constexpr uint32_t ClusterTrianglesArgsSize = 80;
+static constexpr uint32_t ClusterBLASArgsSize = 16;
+static constexpr uint32_t ClusterAccelerationStructureAlignment = 128; // a CLAS's address
+static constexpr uint32_t ClusterBLASAlignment = 256; // a cluster BLAS's address
+
+enum class ClusterOperationMode : uint8_t
+{
+	ImplicitDestinations, // the results go one after another into resultData; their addresses to resultAddresses
+	ExplicitDestinations, // each result goes to the address resultAddresses gives it
+};
+
+// The largest batch an operation is sized for: the counts it is given must not exceed them.
+struct ClusterTrianglesLimits
+{
+	uint32_t maxArgCount = 0;
+	uint32_t maxGeometryIndex = 0; // the largest geometry index of any triangle
+	uint32_t maxTrianglesPerCluster = 0; // at most 256
+	uint32_t maxVerticesPerCluster = 0; // unique vertex indices, at most 256
+	uint32_t maxTotalTriangles = 0;
+	uint32_t maxTotalVertices = 0;
+};
+
+struct ClusterBLASLimits
+{
+	uint32_t maxArgCount = 0;
+	uint32_t maxTotalClusters = 0;
+	uint32_t maxClustersPerArg = 0;
+};
+
+// resultBytes is the size of the whole batch's results with implicit destinations, or of the largest one result with
+// explicit destinations.
+struct ClusterOperationSizes
+{
+	uint64_t resultBytes = 0;
+	uint64_t scratchBytes = 0;
+};
+
+// A place in a buffer, and the stride of the array there where it is one.
+struct BufferAddress
+{
+	ResourceHandle buffer = InvalidResourceHandle;
+	uint64_t offset = 0;
+	uint32_t stride = 0;
+};
+
+// Where a batch of cluster operations reads and writes. The arguments, and their count, need
+// rg::Access::AccelerationStructureBuildInput; resultData and the results AccelerationStructureBuildWrite; the scratch
+// AccelerationStructureScratch. resultAddresses is written with implicit destinations (AccelerationStructureScratch,
+// a UAV outside any acceleration structure buffer) and read with explicit ones (AccelerationStructureBuildInput).
+struct ClusterOperationBatch
+{
+	BufferAddress args;
+	BufferAddress argCount; // a uint the GPU wrote, which the count is the lesser of it and maxArgCount; none = maxArgCount
+	BufferAddress resultData; // implicit destinations only
+	BufferAddress resultAddresses; // 8-byte addresses
+	BufferAddress scratch; // ClusterOperationSizes::scratchBytes, 256-byte aligned
+};
 
 enum class IndirectCommandType
 {
@@ -799,9 +869,11 @@ public:
 	virtual void DispatchMesh(uint32_t threadGroupCountX, uint32_t threadGroupCountY, uint32_t threadGroupCountZ) = 0;
 
 	// defines are Slang preprocessor defines ("NAME" or "NAME=VALUE"); use them for shader permutations.
+	// allowClusteredGeometry: the shader's ray queries may meet cluster BLASes (SupportsClusterAccelerationStructures).
 	virtual PipelineHandle CreateComputePipeline(const std::string &shaderPath,
 												 const std::string &entryPoint,
-												 const std::vector<std::string> &defines = {}) = 0;
+												 const std::vector<std::string> &defines = {},
+												 bool allowClusteredGeometry = false) = 0;
 	virtual void SetComputePipeline(PipelineHandle pipelineHandle) = 0;
 	virtual void Dispatch(uint32_t threadGroupCountX, uint32_t threadGroupCountY, uint32_t threadGroupCountZ) = 0;
 	virtual void SetCompute32BitConstants(const void *data, uint32_t num32BitValues) = 0;
@@ -893,6 +965,28 @@ public:
 									   uint64_t offset,
 									   uint32_t writeCount) = 0;
 	virtual void UAVBarrierForAccelerationStructures() = 0;
+
+	// Cluster acceleration structures (see ClusterOperationBatch): whether the device has them (and partitioned TLASes),
+	// the sizes an operation needs, and the operations, on the recording list. Follow a build with
+	// UAVBarrierForAccelerationStructures before another build reads its results.
+	virtual bool SupportsClusterAccelerationStructures() const = 0;
+	virtual ClusterOperationSizes GetClusterTrianglesSizes(const ClusterTrianglesLimits &limits,
+															 ClusterOperationMode mode) = 0;
+	virtual ClusterOperationSizes GetClusterBLASSizes(const ClusterBLASLimits &limits, ClusterOperationMode mode) = 0;
+	virtual void BuildClustersFromTriangles(const ClusterTrianglesLimits &limits,
+											ClusterOperationMode mode,
+											const ClusterOperationBatch &batch) = 0;
+	virtual void BuildClusterBLASes(const ClusterBLASLimits &limits,
+									ClusterOperationMode mode,
+									const ClusterOperationBatch &batch) = 0;
+	// Applies operations a shader wrote to a partitioned TLAS as last built, in place:
+	// D3D12_RTAS_PARTITIONED_TLAS_OPERATION structures (at most one of each type, 24 bytes each) at ops and their uint
+	// count at opCount, both with rg::Access::AccelerationStructureBuildInput, as do the instance arguments they point at.
+	virtual void UpdatePartitionedTLASFromGPU(AccelerationStructureHandle handle,
+											  const BufferAddress &opCount,
+											  const BufferAddress &ops) = 0;
+	// A buffer's GPU address, for arguments that hold addresses (cluster operations, partitioned TLAS writes).
+	virtual uint64_t GetBufferGPUAddress(ResourceHandle buffer) const = 0;
 
 	// pipeline supplies the root signature for root-constants > 0; ignored otherwise (pass InvalidPipelineHandle).
 	virtual CommandSignatureHandle CreateCommandSignature(IndirectCommandType type,

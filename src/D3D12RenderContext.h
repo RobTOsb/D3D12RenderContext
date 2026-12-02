@@ -105,7 +105,8 @@ public:
 
 	PipelineHandle CreateComputePipeline(const std::string &shaderPath,
 										 const std::string &entryPoint,
-										 const std::vector<std::string> &defines = {}) override;
+										 const std::vector<std::string> &defines = {},
+										 bool allowClusteredGeometry = false) override;
 	void SetComputePipeline(PipelineHandle pipelineHandle) override;
 	void Dispatch(uint32_t threadGroupCountX, uint32_t threadGroupCountY, uint32_t threadGroupCountZ) override;
 	void SetCompute32BitConstants(const void *data, uint32_t num32BitValues) override;
@@ -167,6 +168,20 @@ public:
 							   ResourceHandle writes,
 							   uint64_t offset,
 							   uint32_t writeCount) override;
+	bool SupportsClusterAccelerationStructures() const override;
+	ClusterOperationSizes GetClusterTrianglesSizes(const ClusterTrianglesLimits &limits,
+													 ClusterOperationMode mode) override;
+	ClusterOperationSizes GetClusterBLASSizes(const ClusterBLASLimits &limits, ClusterOperationMode mode) override;
+	void BuildClustersFromTriangles(const ClusterTrianglesLimits &limits,
+									ClusterOperationMode mode,
+									const ClusterOperationBatch &batch) override;
+	void BuildClusterBLASes(const ClusterBLASLimits &limits,
+							ClusterOperationMode mode,
+							const ClusterOperationBatch &batch) override;
+	void UpdatePartitionedTLASFromGPU(AccelerationStructureHandle handle,
+									  const BufferAddress &opCount,
+									  const BufferAddress &ops) override;
+	uint64_t GetBufferGPUAddress(ResourceHandle buffer) const override;
 
 	CommandSignatureHandle CreateCommandSignature(IndirectCommandType type,
 												  uint32_t rootConstantsSizeInBytes,
@@ -417,6 +432,9 @@ private:
 	std::unique_ptr<D3D12Resource> partitionedTlasScratch_;
 	uint64_t partitionedTlasScratchBytes_ = 0;
 	mutable int partitionedTlasSupport_ = -1; // -1 until SupportsPartitionedTLAS has looked
+	// An address in a buffer, or 0 for none; throws for a handle that is not a buffer.
+	D3D12_GPU_VIRTUAL_ADDRESS ResolveBufferAddress(const BufferAddress &address, const char *what) const;
+	void ExecuteClusterOperation(const D3D12_RTAS_OPERATION_INPUTS &inputs, const ClusterOperationBatch &batch);
 	
 	std::unordered_map<AccelerationStructureHandle, AccelerationStructureEntry> accelerationStructures_;
 	std::vector<D3D12TLASInstanceDesc> ToNativeTLASInstances(std::span<const TLASInstance> instances) const;

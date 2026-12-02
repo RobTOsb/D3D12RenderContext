@@ -1505,7 +1505,8 @@ void D3D12RenderContext::SetRaytracing32BitConstants(const void *data, uint32_t 
 
 PipelineHandle D3D12RenderContext::CreateComputePipeline(const std::string &shaderPath,
 														 const std::string &entryPoint,
-														 const std::vector<std::string> &defines)
+														 const std::vector<std::string> &defines,
+														 bool allowClusteredGeometry)
 {
 	const std::wstring wideShaderPath(shaderPath.begin(), shaderPath.end());
 	const std::wstring wideEntryPoint(entryPoint.begin(), entryPoint.end());
@@ -1530,7 +1531,7 @@ PipelineHandle D3D12RenderContext::CreateComputePipeline(const std::string &shad
 
 	auto pipeline = device_->CreateComputePipeline();
 	pipeline->BuildRootSignatureFromShader(compileResult);
-	pipeline->BuildComputePipeline(compileResult);
+	pipeline->BuildComputePipeline(compileResult, allowClusteredGeometry && SupportsClusterAccelerationStructures());
 
 	const PipelineHandle handle = nextPipelineHandle_++;
 	computePipelines_[handle] = std::move(pipeline);
@@ -1617,6 +1618,7 @@ PipelineHandle D3D12RenderContext::CreateRaytracingPipeline(const std::string &s
 	info.maxAttributeSizeInBytes = pipelineDesc.maxAttributeSizeInBytes;
 	info.maxTraceRecursionDepth = pipelineDesc.maxTraceRecursionDepth;
 	info.allowOpacityMicromaps = pipelineDesc.allowOpacityMicromaps;
+	info.allowClusteredGeometry = pipelineDesc.allowClusteredGeometry && SupportsClusterAccelerationStructures();
 
 	pipeline->BuildRaytracingPipeline(info, compileResult);
 
@@ -2265,10 +2267,15 @@ void D3D12RenderContext::EncodePartitionedTLASWrites(std::span<const Partitioned
 	for (size_t i = 0; i < instances.size(); ++i)
 	{
 		const PartitionedTLASInstance &instance = instances[i];
-		auto blasIt = accelerationStructures_.find(instance.blas);
-		if (blasIt == accelerationStructures_.end() || blasIt->second.kind != AccelerationStructureKind::BLAS)
+		D3D12_GPU_VIRTUAL_ADDRESS blasAddress = instance.blasAddress;
+		if (blasAddress == 0)
 		{
-			throw std::runtime_error("EncodePartitionedTLASWrites: invalid BLAS handle.");
+			auto blasIt = accelerationStructures_.find(instance.blas);
+			if (blasIt == accelerationStructures_.end() || blasIt->second.kind != AccelerationStructureKind::BLAS)
+			{
+				throw std::runtime_error("EncodePartitionedTLASWrites: invalid BLAS handle.");
+			}
+			blasAddress = blasIt->second.blas->GetGPUVirtualAddress();
 		}
 		D3D12_RTAS_PARTITIONED_TLAS_OPERATION_WRITE_INSTANCE_ARGS args = {};
 		std::memcpy(args.Transform, instance.transform, sizeof(args.Transform));
@@ -2276,7 +2283,17 @@ void D3D12RenderContext::EncodePartitionedTLASWrites(std::span<const Partitioned
 		args.InstanceMask = instance.instanceMask;
 		args.InstanceContributionToHitGroupIndex = instance.hitGroupIndex;
 		args.InstanceFlags = instance.flags;
-		args.AccelerationStructure = blasIt->second.blas->GetGPUVirtualAddress();
+		if (instance.explicitBounds)
+		{
+			args.InstanceFlags |= D3D12_RTAS_PARTITIONED_TLAS_INSTANCE_FLAG_ENABLE_EXPLICIT_AABB;
+			args.ExplicitAABB.MinX = instance.boundsMin[0];
+			args.ExplicitAABB.MinY = instance.boundsMin[1];
+			args.ExplicitAABB.MinZ = instance.boundsMin[2];
+			args.ExplicitAABB.MaxX = instance.boundsMax[0];
+			args.ExplicitAABB.MaxY = instance.boundsMax[1];
+			args.ExplicitAABB.MaxZ = instance.boundsMax[2];
+		}
+		args.AccelerationStructure = blasAddress;
 		args.InstanceIndex = instance.instanceIndex;
 		args.PartitionIndex = instance.partition;
 		std::memcpy(out.data() + i * PartitionedTLASWriteStride, &args, sizeof(args));
@@ -2414,6 +2431,177 @@ void D3D12RenderContext::UpdatePartitionedTLAS(AccelerationStructureHandle handl
 						 writeCount,
 						 scratch,
 						 false);
+}
+
+bool D3D12RenderContext::SupportsClusterAccelerationStructures() const
+{
+	return SupportsPartitionedTLAS() && device_->SupportsClusteredGeometry();
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS D3D12RenderContext::ResolveBufferAddress(const BufferAddress &address, const char *what) const
+{
+	if (address.buffer == InvalidResourceHandle)
+	{
+		return 0;
+	}
+	auto it = resources_.find(address.buffer);
+	if (it == resources_.end() || !it->second.isBuffer)
+	{
+		throw std::runtime_error(std::format("Cluster operation: the {} is not a buffer.", what));
+	}
+	return it->second.resourcePtr->GetResource()->GetGPUVirtualAddress() + address.offset;
+}
+
+uint64_t D3D12RenderContext::GetBufferGPUAddress(ResourceHandle buffer) const
+{
+	BufferAddress address;
+	address.buffer = buffer;
+	return ResolveBufferAddress(address, "buffer");
+}
+
+namespace
+{
+	D3D12_RTAS_OPERATION_MODE ToNativeClusterMode(ClusterOperationMode mode)
+	{
+		return mode == ClusterOperationMode::ExplicitDestinations ? D3D12_RTAS_OPERATION_MODE_EXPLICIT_DESTINATIONS
+																   : D3D12_RTAS_OPERATION_MODE_IMPLICIT_DESTINATIONS;
+	}
+
+	D3D12_RTAS_CLUSTER_TRIANGLES_INPUTS_DESC ToNativeClusterTriangles(const ClusterTrianglesLimits &limits,
+																	  ClusterOperationMode mode)
+	{
+		D3D12_RTAS_CLUSTER_TRIANGLES_INPUTS_DESC desc = {};
+		desc.ClusterLimits.MaxArgCount = limits.maxArgCount;
+		desc.ClusterLimits.MaxGeometryIndexValue = limits.maxGeometryIndex;
+		desc.ClusterLimits.MaxUniqueGeometryIndexAndFlagsCountPerCluster = 1;
+		desc.ClusterLimits.MaxTriangleCountPerCluster = limits.maxTrianglesPerCluster;
+		desc.ClusterLimits.MaxUniqueVertexIndexCountPerCluster = limits.maxVerticesPerCluster;
+		desc.ClusterLimits.MaxTotalTriangleCount = limits.maxTotalTriangles;
+		desc.ClusterLimits.MaxSumOfUniqueVertexIndexCounts = limits.maxTotalVertices;
+		desc.ClusterLimits.MaxOpacityMicromapIndicesPerCluster = 0;
+		desc.Flags = D3D12_RTAS_OPERATION_FLAG_FAST_TRACE;
+		desc.Mode = ToNativeClusterMode(mode);
+		desc.VertexFormat = D3D12_VERTEX_FORMAT_FLOAT32_3;
+		desc.IndexFormat = D3D12_INDEX_FORMAT_UINT32;
+		desc.GeometryIndexAndFlagsIndexFormat = D3D12_INDEX_FORMAT_NONE;
+		desc.OpacityMicromapIndexFormat = D3D12_INDEX_FORMAT_NONE;
+		desc.MinPositionTruncateBitCount = 0;
+		return desc;
+	}
+
+	D3D12_RTAS_CLAS_INPUTS_DESC ToNativeClusterBLAS(const ClusterBLASLimits &limits, ClusterOperationMode mode)
+	{
+		D3D12_RTAS_CLAS_INPUTS_DESC desc = {};
+		desc.Flags = D3D12_RTAS_OPERATION_FLAG_FAST_TRACE;
+		desc.MaxArgCount = limits.maxArgCount;
+		desc.Mode = ToNativeClusterMode(mode);
+		desc.MaxTotalClasCount = limits.maxTotalClusters;
+		desc.MaxClasCountPerArg = limits.maxClustersPerArg;
+		return desc;
+	}
+} // namespace
+
+ClusterOperationSizes D3D12RenderContext::GetClusterTrianglesSizes(const ClusterTrianglesLimits &limits,
+																	ClusterOperationMode mode)
+{
+	const D3D12_RTAS_CLUSTER_TRIANGLES_INPUTS_DESC desc = ToNativeClusterTriangles(limits, mode);
+	D3D12_RTAS_OPERATION_INPUTS inputs = {};
+	inputs.Type = D3D12_RTAS_OPERATION_TYPE_BUILD_CLAS_FROM_TRIANGLES;
+	inputs.pClusterTrianglesDesc = &desc;
+	D3D12_RTAS_OPERATION_PREBUILD_INFO info = {};
+	device_->GetRTASOperationPrebuildInfo(inputs, info);
+	return { info.ResultDataMaxSizeInBytes, info.ScratchDataSizeInBytes };
+}
+
+ClusterOperationSizes D3D12RenderContext::GetClusterBLASSizes(const ClusterBLASLimits &limits, ClusterOperationMode mode)
+{
+	const D3D12_RTAS_CLAS_INPUTS_DESC desc = ToNativeClusterBLAS(limits, mode);
+	D3D12_RTAS_OPERATION_INPUTS inputs = {};
+	inputs.Type = D3D12_RTAS_OPERATION_TYPE_BUILD_BLAS_FROM_CLAS;
+	inputs.pClasDesc = &desc;
+	D3D12_RTAS_OPERATION_PREBUILD_INFO info = {};
+	device_->GetRTASOperationPrebuildInfo(inputs, info);
+	return { info.ResultDataMaxSizeInBytes, info.ScratchDataSizeInBytes };
+}
+
+void D3D12RenderContext::ExecuteClusterOperation(const D3D12_RTAS_OPERATION_INPUTS &inputs,
+												 const ClusterOperationBatch &batch)
+{
+	D3D12_RTAS_BATCHED_OPERATION_DATA data = {};
+	data.AddressResolutionFlags = D3D12_RTAS_OPERATION_ADDRESS_RESOLUTION_FLAG_NONE;
+	data.BatchResultData = ResolveBufferAddress(batch.resultData, "result data");
+	data.BatchScratchData = ResolveBufferAddress(batch.scratch, "scratch");
+	data.ResultAddressArray.StartAddress = ResolveBufferAddress(batch.resultAddresses, "result address array");
+	data.ResultAddressArray.StrideInBytes = batch.resultAddresses.stride != 0 ? batch.resultAddresses.stride : 8;
+	data.IndirectArgumentArray.StartAddress = ResolveBufferAddress(batch.args, "argument array");
+	data.IndirectArgumentArray.StrideInBytes = batch.args.stride;
+	data.IndirectArgumentArraySize = ResolveBufferAddress(batch.argCount, "argument count");
+	if (data.IndirectArgumentArray.StartAddress == 0 || data.ResultAddressArray.StartAddress == 0 ||
+		(data.BatchScratchData % D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT) != 0)
+	{
+		throw std::runtime_error("Cluster operation: no arguments, no result addresses or unaligned scratch.");
+	}
+
+	D3D12_RTAS_OPERATION_DESC desc = {};
+	desc.Inputs = inputs;
+	desc.pBatchedOperationData = &data;
+	D3D12CommandList *cmdList = RecordingList(perFrameResources_[currentFrameIndex_]);
+	cmdList->ExecuteIndirectRTASOperations(std::span<const D3D12_RTAS_OPERATION_DESC>(&desc, 1));
+}
+
+void D3D12RenderContext::BuildClustersFromTriangles(const ClusterTrianglesLimits &limits,
+													ClusterOperationMode mode,
+													const ClusterOperationBatch &batch)
+{
+	static_assert(sizeof(D3D12_RTAS_OPERATION_BUILD_CLAS_FROM_TRIANGLES_ARGS) == ClusterTrianglesArgsSize);
+	if (limits.maxArgCount == 0)
+	{
+		return;
+	}
+	const D3D12_RTAS_CLUSTER_TRIANGLES_INPUTS_DESC desc = ToNativeClusterTriangles(limits, mode);
+	D3D12_RTAS_OPERATION_INPUTS inputs = {};
+	inputs.Type = D3D12_RTAS_OPERATION_TYPE_BUILD_CLAS_FROM_TRIANGLES;
+	inputs.pClusterTrianglesDesc = &desc;
+	ExecuteClusterOperation(inputs, batch);
+}
+
+void D3D12RenderContext::BuildClusterBLASes(const ClusterBLASLimits &limits,
+											ClusterOperationMode mode,
+											const ClusterOperationBatch &batch)
+{
+	static_assert(sizeof(D3D12_RTAS_OPERATION_BUILD_BLAS_FROM_CLAS_ARGS) == ClusterBLASArgsSize);
+	if (limits.maxArgCount == 0)
+	{
+		return;
+	}
+	const D3D12_RTAS_CLAS_INPUTS_DESC desc = ToNativeClusterBLAS(limits, mode);
+	D3D12_RTAS_OPERATION_INPUTS inputs = {};
+	inputs.Type = D3D12_RTAS_OPERATION_TYPE_BUILD_BLAS_FROM_CLAS;
+	inputs.pClasDesc = &desc;
+	ExecuteClusterOperation(inputs, batch);
+}
+
+void D3D12RenderContext::UpdatePartitionedTLASFromGPU(AccelerationStructureHandle handle,
+													  const BufferAddress &opCount,
+													  const BufferAddress &ops)
+{
+	static_assert(sizeof(D3D12_RTAS_PARTITIONED_TLAS_OPERATION) == 24);
+	auto it = accelerationStructures_.find(handle);
+	if (it == accelerationStructures_.end() || it->second.kind != AccelerationStructureKind::PartitionedTLAS)
+	{
+		throw std::runtime_error("UpdatePartitionedTLASFromGPU: handle does not refer to a partitioned TLAS.");
+	}
+	const D3D12_GPU_VIRTUAL_ADDRESS countAddress = ResolveBufferAddress(opCount, "operation count");
+	const D3D12_GPU_VIRTUAL_ADDRESS opsAddress = ResolveBufferAddress(ops, "operations");
+	if (countAddress == 0 || opsAddress == 0 || (countAddress % 4) != 0 || (opsAddress % 8) != 0)
+	{
+		throw std::runtime_error("UpdatePartitionedTLASFromGPU: the count and operations must be aligned buffers.");
+	}
+	D3D12PartitionedTLAS &ptlas = *it->second.partitionedTlas;
+	const D3D12_GPU_VIRTUAL_ADDRESS scratch = PartitionedTLASScratch(ptlas.GetScratchSize());
+	D3D12CommandList *cmdList = RecordingList(perFrameResources_[currentFrameIndex_]);
+	PartitionedTLASScratchBarrier(cmdList);
+	ptlas.ApplyOperations(cmdList, countAddress, opsAddress, scratch);
 }
 
 void D3D12RenderContext::DestroyAccelerationStructure(AccelerationStructureHandle handle)
