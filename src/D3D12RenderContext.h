@@ -71,6 +71,8 @@ public:
 		return static_cast<Format>(swapchain_->GetBackBufferFormat());
 	}
 
+	void ResizeSwapchain(uint width, uint height, bool useHDR) override;
+
 	void CreatePerFrameResources() override;
 	void BeginFrame() override;
 	void EndFrame() override;
@@ -121,6 +123,7 @@ public:
 	PipelineHandle CreateRaytracingPipeline(const std::string &shaderPath,
 											const RaytracingPipelineDesc &pipelineDesc) override;
 	void SetRaytracingPipeline(PipelineHandle pipelineHandle) override;
+	void DestroyPipeline(PipelineHandle pipelineHandle) override;
 	void SetRaytracing32BitConstants(const void *data, uint32_t num32BitValues) override;
 	void SetRaytracingSRV(uint32_t shaderRegister, ResourceHandle resource) override;
 	void SetRaytracingUAV(uint32_t shaderRegister, ResourceHandle resource) override;
@@ -140,6 +143,7 @@ public:
 	void AddMissShaderRecord(ShaderTableHandle table, const std::string &exportName) override;
 	void AddHitGroupShaderRecord(ShaderTableHandle table, const std::string &exportName) override;
 	void BuildShaderTable(ShaderTableHandle table) override;
+	void DestroyShaderTable(ShaderTableHandle table) override;
 	void DispatchRays(ShaderTableHandle table, uint32_t width, uint32_t height, uint32_t depth) override;
 
 	AccelerationStructureHandle CreateOpacityMicromapArray(std::span<const uint8_t> data,
@@ -349,6 +353,8 @@ private:
 	std::unordered_map<PipelineHandle, std::unique_ptr<D3D12ComputePipeline>> computePipelines_;
 	std::unordered_map<PipelineHandle, std::unique_ptr<D3D12RaytracingPipeline>> raytracingPipelines_;
 	PipelineHandle nextPipelineHandle_ = 0;
+	std::vector<PipelineHandle> freePipelineHandles_; // destroyed, to hand out again before nextPipelineHandle_
+	PipelineHandle AllocatePipelineHandle();
 	D3D12GraphicsPipeline *currentGraphicsPipeline_ = nullptr;
 	D3D12ComputePipeline *currentComputePipeline_ = nullptr;
 	D3D12RaytracingPipeline *currentRaytracingPipeline_ = nullptr;
@@ -403,6 +409,7 @@ private:
 
 	std::unordered_map<ShaderTableHandle, std::unique_ptr<D3D12ShaderTable>> shaderTables_;
 	ShaderTableHandle nextShaderTableHandle_ = 0;
+	std::vector<ShaderTableHandle> freeShaderTableHandles_;
 
 	enum class AccelerationStructureKind
 	{

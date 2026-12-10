@@ -888,6 +888,9 @@ public:
 	virtual PipelineHandle CreateRaytracingPipeline(const std::string &shaderPath,
 													const RaytracingPipelineDesc &pipelineDesc) = 0;
 	virtual void SetRaytracingPipeline(PipelineHandle pipelineHandle) = 0;
+	// Destroys a graphics, compute or raytracing pipeline now, with the constant buffers made for its scalars, and its
+	// handle may be handed out again: no command list in flight may still use it. Unknown handles are ignored.
+	virtual void DestroyPipeline(PipelineHandle pipelineHandle) = 0;
 	// Root constants go wherever the raytracing shader's g_PushConstants/pushConstants CBV is declared.
 	virtual void SetRaytracing32BitConstants(const void *data, uint32_t num32BitValues) = 0;
 	virtual void SetRaytracingSRV(uint32_t shaderRegister, ResourceHandle resource) = 0;
@@ -910,6 +913,9 @@ public:
 	virtual void AddRayGenShaderRecord(ShaderTableHandle table, const std::string &exportName) = 0;
 	virtual void AddMissShaderRecord(ShaderTableHandle table, const std::string &exportName) = 0;
 	virtual void AddHitGroupShaderRecord(ShaderTableHandle table, const std::string &exportName) = 0;
+	// Destroys a shader table now, and its handle may be handed out again: no command list in flight may still use
+	// it. Destroy a raytracing pipeline's tables before the pipeline. Unknown handles are ignored.
+	virtual void DestroyShaderTable(ShaderTableHandle table) = 0;
 	virtual void BuildShaderTable(ShaderTableHandle table) = 0;
 	virtual void DispatchRays(ShaderTableHandle table, uint32_t width, uint32_t height, uint32_t depth) = 0;
 
@@ -1013,6 +1019,10 @@ public:
 	virtual Resource GetCurrentBackBuffer() = 0;
 	virtual ResourceHandle GetCurrentBackBufferHandle() const = 0;
 	virtual Format GetBackBufferFormat() const = 0;
+	// Resizes the swapchain to the window's new size and switches it between SDR and HDR10, keeping everything else.
+	// Call between frames: it waits for the GPU. The back buffer handles change, and GetUseHDR says whether HDR10 took
+	// (it stays SDR when the output cannot present HDR10).
+	virtual void ResizeSwapchain(uint width, uint height, bool useHDR) = 0;
 
 	virtual PipelineHandle CreateGraphicsPipeline(const std::string &shaderPath,
 												  std::span<PipelineEntryPoint> entryPoints,
@@ -1161,7 +1171,7 @@ public:
 		return currentFrame_;
 	}
 
-	// Output/swapchain resolution - fixed for the life of the window.
+	// Output/swapchain resolution: the window's, changed by ResizeSwapchain.
 	uint GetWindowWidth() const
 	{
 		return windowWidth_;

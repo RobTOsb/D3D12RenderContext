@@ -15,6 +15,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 
 static uint64_t AlignUp(uint64_t size, uint64_t alignment)
 {
@@ -1434,7 +1435,7 @@ PipelineHandle D3D12RenderContext::CreateGraphicsPipeline(const std::string &sha
 	pipeline->BuildRootSignatureFromShader(compileResult);
 	pipeline->BuildGraphicsPipeline(TranslateGraphicsPipelineInfo(pipelineInfo), compileResult);
 
-	const PipelineHandle handle = nextPipelineHandle_++;
+	const PipelineHandle handle = AllocatePipelineHandle();
 	graphicsPipelines_[handle] = std::move(pipeline);
 	return handle;
 }
@@ -1533,7 +1534,7 @@ PipelineHandle D3D12RenderContext::CreateComputePipeline(const std::string &shad
 	pipeline->BuildRootSignatureFromShader(compileResult);
 	pipeline->BuildComputePipeline(compileResult, allowClusteredGeometry && SupportsClusterAccelerationStructures());
 
-	const PipelineHandle handle = nextPipelineHandle_++;
+	const PipelineHandle handle = AllocatePipelineHandle();
 	computePipelines_[handle] = std::move(pipeline);
 	return handle;
 }
@@ -1559,6 +1560,88 @@ void D3D12RenderContext::SetRaytracingPipeline(PipelineHandle pipelineHandle)
 			resourceDescriptorHeap_->GetGPUDescriptorHandleForHeapStart(),
 			[&](uint32_t param, GPUDescriptorHandle handle)
 			{ RecordingList(frameResources)->SetComputeDescriptorTable(param, handle); });
+}
+
+PipelineHandle D3D12RenderContext::AllocatePipelineHandle()
+{
+	if (!freePipelineHandles_.empty())
+	{
+		const PipelineHandle handle = freePipelineHandles_.back();
+		freePipelineHandles_.pop_back();
+		return handle;
+	}
+	if (nextPipelineHandle_ == std::numeric_limits<PipelineHandle>::max())
+	{
+		throw std::runtime_error("Out of pipeline handles: destroy pipelines that are no longer used.");
+	}
+	return nextPipelineHandle_++;
+}
+
+void D3D12RenderContext::DestroyPipeline(PipelineHandle pipelineHandle)
+{
+	// The pipeline, its root signature, and whether it is the one bound, whichever kind it is.
+	const void *pipeline = nullptr;
+	const D3D12ReflectedRootSignature *rootSignature = nullptr;
+	bool bound = false;
+	if (auto it = graphicsPipelines_.find(pipelineHandle); it != graphicsPipelines_.end())
+	{
+		pipeline = it->second.get();
+		rootSignature = &it->second->GetReflectedRootSignature();
+		bound = currentGraphicsPipeline_ == it->second.get();
+		if (bound)
+		{
+			currentGraphicsPipeline_ = nullptr;
+			graphicsRootParameters_ = {};
+		}
+	}
+	else if (auto cit = computePipelines_.find(pipelineHandle); cit != computePipelines_.end())
+	{
+		pipeline = cit->second.get();
+		rootSignature = &cit->second->GetReflectedRootSignature();
+		bound = currentComputePipeline_ == cit->second.get();
+		if (bound)
+		{
+			currentComputePipeline_ = nullptr;
+			computeRootParameters_ = {};
+		}
+	}
+	else if (auto rit = raytracingPipelines_.find(pipelineHandle); rit != raytracingPipelines_.end())
+	{
+		pipeline = rit->second.get();
+		rootSignature = &rit->second->GetReflectedRootSignature();
+		bound = currentRaytracingPipeline_ == rit->second.get();
+		if (bound)
+		{
+			currentRaytracingPipeline_ = nullptr;
+			raytracingRootParameters_ = {};
+		}
+	}
+	else
+	{
+		return;
+	}
+	if (bound)
+	{
+		lastBoundPipelineKind_ = PipelineKind::None;
+	}
+
+	// Keyed by address, which a later pipeline may reuse: a stale entry would hand it a buffer of the wrong size.
+	std::erase_if(scalarConstantBuffers_,
+				  [&](const auto &entry)
+				  {
+					  if (entry.first.pipeline != pipeline)
+					  {
+						  return false;
+					  }
+					  DestroyResource(entry.second);
+					  return true;
+				  });
+	std::erase_if(reportedRootParameters_, [&](const auto &entry) { return entry.first == rootSignature; });
+
+	graphicsPipelines_.erase(pipelineHandle);
+	computePipelines_.erase(pipelineHandle);
+	raytracingPipelines_.erase(pipelineHandle);
+	freePipelineHandles_.push_back(pipelineHandle);
 }
 
 PipelineHandle D3D12RenderContext::CreateRaytracingPipeline(const std::string &shaderPath,
@@ -1622,7 +1705,7 @@ PipelineHandle D3D12RenderContext::CreateRaytracingPipeline(const std::string &s
 
 	pipeline->BuildRaytracingPipeline(info, compileResult);
 
-	const PipelineHandle handle = nextPipelineHandle_++;
+	const PipelineHandle handle = AllocatePipelineHandle();
 	raytracingPipelines_[handle] = std::move(pipeline);
 	return handle;
 }
@@ -1673,9 +1756,30 @@ ShaderTableHandle D3D12RenderContext::CreateShaderTable(PipelineHandle raytracin
 		throw std::runtime_error("CreateShaderTable: invalid raytracing pipeline handle.");
 	}
 
-	const ShaderTableHandle handle = nextShaderTableHandle_++;
+	ShaderTableHandle handle;
+	if (!freeShaderTableHandles_.empty())
+	{
+		handle = freeShaderTableHandles_.back();
+		freeShaderTableHandles_.pop_back();
+	}
+	else if (nextShaderTableHandle_ == std::numeric_limits<ShaderTableHandle>::max())
+	{
+		throw std::runtime_error("Out of shader table handles: destroy shader tables that are no longer used.");
+	}
+	else
+	{
+		handle = nextShaderTableHandle_++;
+	}
 	shaderTables_[handle] = std::make_unique<D3D12ShaderTable>(device_.get(), it->second.get());
 	return handle;
+}
+
+void D3D12RenderContext::DestroyShaderTable(ShaderTableHandle table)
+{
+	if (shaderTables_.erase(table) != 0)
+	{
+		freeShaderTableHandles_.push_back(table);
+	}
 }
 
 void D3D12RenderContext::AddRayGenShaderRecord(ShaderTableHandle table, const std::string &exportName)
@@ -3790,6 +3894,25 @@ void D3D12RenderContext::SwapTextures(ResourceHandle a, ResourceHandle b)
 	resourceDescriptorHeap_->FreeResource(scratch);
 	resourceDescriptorHeap_->MarkDirty(first.descriptorIndex);
 	resourceDescriptorHeap_->MarkDirty(second.descriptorIndex);
+}
+
+void D3D12RenderContext::ResizeSwapchain(uint width, uint height, bool useHDR)
+{
+	if (width == 0 || height == 0)
+	{
+		return;
+	}
+	WaitForGPUIdle();
+	// The swapchain can only resize once nothing refers to its buffers.
+	for (ResourceHandle handle: backBufferHandles_)
+	{
+		DestroyResource(handle);
+	}
+	backBufferHandles_.clear();
+	useHDR_ = swapchain_->Reconfigure(width, height, useHDR);
+	windowWidth_ = width;
+	windowHeight_ = height;
+	RegisterSwapchainBackBuffers();
 }
 
 void D3D12RenderContext::RegisterSwapchainBackBuffers()
