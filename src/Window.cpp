@@ -188,7 +188,7 @@ long long __stdcall Window::WindowProc(HWND__ *hwnd, uint32_t msg, uintptr_t wPa
 		}
 		case WM_KEYDOWN:
 		{
-			if (wParam == VK_ESCAPE)
+			if (wParam == VK_ESCAPE && !imguiWantsKeyboard && !(lParam & 0x40000000))
 			{
 				DestroyWindow(reinterpret_cast<HWND>(hwnd));
 			}

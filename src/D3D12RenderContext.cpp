@@ -215,6 +215,12 @@ void D3D12RenderContext::WaitForGPUIdle()
 			frameResources.fence->Wait(frameResources.fenceValue);
 		}
 	}
+	// Present queues work on the back buffer after the frame's own signals, so the graphics queue needs one past it.
+	const uint32_t graphics = static_cast<uint32_t>(QueueType::Graphics);
+	if (queueFences_[graphics])
+	{
+		graphicsQueue_->Signal(queueFences_[graphics].get(), ++queueFenceValues_[graphics]);
+	}
 	for (uint32_t q = 0; q < kQueueTypeCount; ++q)
 	{
 		if (queueFences_[q])
